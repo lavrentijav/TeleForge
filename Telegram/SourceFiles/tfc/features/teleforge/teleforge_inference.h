@@ -24,6 +24,8 @@ struct InferenceParams {
 	long long peerId = 0;
 	QString retrievalQuery;
 	std::vector<InferenceTurn> chronologicalTurns;
+	// Closing instruction for the answer; merged into the last user turn.
+	QString replyInstruction;
 	LmStudioRequestOptions lmOptions;
 };
 
@@ -32,9 +34,26 @@ struct PreparedChatCompletion {
 	LmStudioRequestOptions lmOptions;
 };
 
+// Inputs come from the active account and chat. Callers include contextual
+// text only for sources the account owner enabled for this chat.
+struct DraftRequest {
+	QString instruction;
+	QString chatContext;
+	QString memoryContext;
+	QString calendarContext;
+	QString lightweightModel;
+};
+
+// Generates editable text. The provider request does not advertise chat tools.
+void RequestTeleForgeDraft(
+	const DraftRequest &request,
+	LmStudioBridge::SuccessCallback onDraft,
+	LmStudioBridge::ErrorCallback onError = {});
+
 // Result of a tool-aware reply generation.
 struct TeleForgeReplyOutcome {
 	bool shouldReply = true;  // false when the model called the no_reply tool
+	bool acted = false;       // a chat action already delivered the response
 	QStringList parts;        // messages to deliver; >1 means "ladder"
 	QString error;            // non-empty => generation failed
 };
@@ -45,6 +64,13 @@ void ApplyEndpointsFromStorage();
 
 [[nodiscard]] PreparedChatCompletion PrepareTeleForgeCompletion(
 	const InferenceParams &params);
+
+/// Same assembly, but memory retrieval (embedding + rerank) runs on
+/// Ai::Worker and the result arrives on the main thread. The callback is
+/// dropped only when a newer request for the same chat supersedes this one.
+void PrepareTeleForgeCompletionAsync(
+	const InferenceParams &params,
+	Fn<void(PreparedChatCompletion)> done);
 
 void RequestTeleForgeCompletion(
 	const InferenceParams &params,

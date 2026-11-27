@@ -1,5 +1,7 @@
 #include "tfc/features/teleforge/teleforge_bootstrap.h"
 
+#include "tfc/features/archive/archive_hooks.h"
+#include "tfc/features/archive/archive_search_service.h"
 #include "tfc/features/plugins/plugin_manager.h"
 #include "tfc/features/ghost/tf_ghost_read.h"
 #include "tfc/features/plugins/plugin_runner.h"
@@ -8,6 +10,7 @@
 #include "tfc/features/subscription/teleforge_subscription.h"
 #include "tfc/features/sync/teleforge_ssh_tunnel.h"
 #include "tfc/features/sync/teleforge_sync.h"
+#include "tfc/features/sync/teleforge_sync_watch.h"
 #include "tfc/features/teleforge/teleforge_core.h"
 #include "tfc/features/teleforge/teleforge_inference.h"
 #include "tfc/features/teleforge/teleforge_llama_runtime.h"
@@ -17,6 +20,7 @@
 #include "tfc/features/teleforge/tf_deleted_restore.h"
 #include "tfc/features/teleforge/tf_peer_archive.h"
 #include "core/application.h"
+#include "data/data_changes.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "history/history.h"
@@ -32,6 +36,7 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QTimer>
 
 namespace TeleForge {
 
@@ -51,6 +56,8 @@ void initialize() {
 	ApplyEndpointsFromStorage();
 	TeleForge::Spy::initializeStorage();
 	TeleForge::Sync::initialize();
+	// Bring the search index up to date with everything stored so far.
+	TeleForge::Archive::SearchService::startCatchUp();
 	TeleForge::Plugins::initialize();
 	const auto attachPeerArchive = [](not_null<Main::Session*> session) {
 		static auto attached = base::flat_set<not_null<Main::Session*>>();
@@ -76,6 +83,8 @@ void initialize() {
 					item->out() ? u"message_out"_q : u"message_in"_q,
 					json);
 			}, session->lifetime());
+
+			TeleForge::Archive::attach(session);
 		}
 	};
 	if (const auto session = Core::App().maybePrimarySession()) {
@@ -89,6 +98,23 @@ void initialize() {
 		TeleForge::Sync::ensureSyncChat(session, [=](bool ok, QString) {
 			TeleForge::Sync::checkRemoteFreshness(session);
 		});
+		// Instant reaction to remote writes (LISTEN/NOTIFY + keepalive ping).
+		TeleForge::Sync::StartWatcher(session);
+	}
+	// Safety net for the notification channel: a NOTIFY can be missed while the
+	// connection stays formally alive, so a rare poll still catches up.
+	if (const auto app = QCoreApplication::instance()) {
+		static auto poll = (QTimer*)nullptr;
+		if (!poll) {
+			poll = new QTimer(app);
+			poll->setInterval(15 * 60 * 1000);
+			QObject::connect(poll, &QTimer::timeout, [] {
+				if (const auto session = Core::App().maybePrimarySession()) {
+					TeleForge::Sync::checkRemoteFreshness(session);
+				}
+			});
+			poll->start();
+		}
 	}
 	static auto sessionChangesLifetime = rpl::lifetime();
 	Core::App().domain().activeSessionChanges(
@@ -108,6 +134,7 @@ void initialize() {
 		QObject::connect(app, &QCoreApplication::aboutToQuit, [] {
 			Spy::flushPending();
 			Plugins::PluginRunner::shutdown();
+			TeleForge::Sync::StopWatcher();
 			ShutdownNativeChatLlama();
 			ShutdownNativeEmbedLlama();
 			Ssh::ShutdownAllTunnels();

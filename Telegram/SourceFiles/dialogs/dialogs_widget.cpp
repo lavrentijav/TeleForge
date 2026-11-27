@@ -110,7 +110,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "tfc/tf_settings.h"
+#include "tfc/ui/ghost_online_warn.h"
 #include "tfc/utils/taptic_engine/taptic_engine.h"
+#include "ui/layers/box_content.h"
+#include "ui/layers/generic_box.h"
+#include "ui/boxes/confirm_box.h"
 #include "tfc/utils/telegram_helpers.h"
 
 
@@ -478,10 +482,18 @@ Widget::Widget(
 , _jumpToDate(
 	_searchControls,
 	object_ptr<Ui::IconButton>(this, st::dialogsCalendar))
-, _cancelSearch(_searchControls, st::dialogsCancelSearch)
-, _lockUnlock(
-	_searchControls,
-	object_ptr<Ui::IconButton>(this, st::dialogsLock))
+	, _cancelSearch(_searchControls, st::dialogsCancelSearch)
+	, _lockUnlock(
+		_searchControls,
+		object_ptr<Ui::IconButton>(this, st::dialogsLock))
+	, _ghostToggle(
+		_searchControls,
+		st::dialogsMenuToggle.ripple,
+		TfUi::GhostGlyph::Ghost)
+	, _ghostQueue(
+		_searchControls,
+		st::dialogsMenuToggle.ripple,
+		TfUi::GhostGlyph::Queue)
 , _scroll(this)
 , _scrollToTop(_scroll, st::dialogsToUp)
 , _stories((_layout != Layout::Child)
@@ -527,6 +539,43 @@ Widget::Widget(
 	}, _innerList->lifetime());
 	_scrollToTop->raise();
 	_lockUnlock->toggle(false, anim::type::instant);
+
+	// The button exists only while the mode is on, so it reads as a state
+	// indicator, not a toggle: turning ghost off always goes through a
+	// confirmation, because the next outgoing action becomes visible.
+	_ghostToggle->setClickedCallback([=] {
+		auto &ghost = TfSettings::ghost(&controller->session());
+		if (!ghost.isGhostModeActive()) {
+			return;
+		}
+		const auto weak = base::make_weak(controller);
+		controller->uiShow()->show(Box([=](not_null<Ui::GenericBox*> box) {
+			::Ui::ConfirmBox(box, {
+				.text = { u"Выключить режим призрака?"_q },
+				.confirmed = [=](Fn<void()> close) {
+					if (const auto strong = weak.get()) {
+						TfSettings::ghost(&strong->session())
+							.setGhostModeEnabled(false);
+					}
+					close();
+				},
+				.confirmText = rpl::single(u"Выключить"_q),
+			});
+		}));
+	});
+	_ghostQueue->setClickedCallback([=] {
+		Ayu::GhostOnlineWarn::showQueue(controller);
+	});
+	rpl::combine(
+		TfSettings::ghost(&controller->session()).ghostModeActiveValue(),
+		Ayu::GhostOnlineWarn::hasQueuedActions(&controller->session())
+	) | rpl::on_next([=](bool active, bool pending) {
+		_ghostToggle->setActive(active);
+		_ghostQueue->setActive(pending);
+		// Visibility of the ghost button depends on the narrow layout too, so
+		// it is recomputed in one place instead of being toggled here.
+		updateControlsGeometry();
+	}, lifetime());
 
 	_inner->updated(
 	) | rpl::on_next([=] {
@@ -4670,12 +4719,19 @@ void Widget::updateControlsGeometry() {
 		? ((smallw - ratiow) / float64(smallw - _narrowWidth))
 		: 0.;
 
-	auto filterLeft = (controller()->filtersWidth()
+	const auto filtersShown = (controller()->filtersWidth() != 0);
+	const auto wide = (narrowRatio <= 0.);
+	const auto ghostVisible = wide
+		&& TfSettings::ghost(&controller()->session()).isGhostModeActive();
+	const auto ghostWidth = ghostVisible ? _ghostToggle->width() : 0;
+	auto filterLeft = (filtersShown
 		? st::dialogsFilterSkip
 		: (st::dialogsFilterPadding.x() + _mainMenu.toggle->width()))
+		+ ghostWidth
 		+ st::dialogsFilterPadding.x();
 	const auto filterRight = st::dialogsFilterSkip
-		+ st::dialogsFilterPadding.x();
+		+ st::dialogsFilterPadding.x()
+		+ (wide ? _ghostQueue->width() : 0);
 	const auto filterWidth = std::max(ratiow, smallw)
 		- filterLeft
 		- filterRight;
@@ -4701,6 +4757,14 @@ void Widget::updateControlsGeometry() {
 		(_narrowWidth - _mainMenu.toggle->width()) / 2,
 		narrowRatio);
 	_mainMenu.toggle->moveToLeft(mainMenuLeft, st::dialogsFilterPadding.y());
+
+	// Both ghost controls collapse with the narrow layout, where the search
+	// field slides to the centre and there is no room for extra icons.
+	_ghostToggle->setVisible(ghostVisible);
+	_ghostQueue->setVisible(wide);
+	_ghostToggle->moveToLeft(
+		filterLeft - st::dialogsFilterPadding.x() - ghostWidth,
+		st::dialogsFilterPadding.y());
 	_mainMenu.under->setGeometry(
 		0,
 		0,
@@ -4718,6 +4782,9 @@ void Widget::updateControlsGeometry() {
 
 	auto right = filterLeft + filterWidth;
 	_cancelSearch->moveToLeft(right - _cancelSearch->width(), _search->y());
+	const auto ghostY = _search->y()
+		+ (_search->height() - _ghostQueue->height()) / 2;
+	_ghostQueue->moveToLeft(right, ghostY);
 	right -= _jumpToDate->width();
 	_jumpToDate->moveToLeft(right, _search->y());
 	right -= _chooseFromUser->width();

@@ -68,55 +68,6 @@ void SavePeerRow(
 	return true;
 }
 
-void AddCollapsibleSpyHistory(
-		not_null<Ui::VerticalLayout*> parent,
-		not_null<UserData*> user) {
-	const auto since = base::unixtime::now() - 7 * 86400;
-	const auto events = TeleForge::Spy::loadRecentForUser(
-		user->id.value,
-		since);
-	const auto usesApprox = TeleForge::Spy::lastseenUsesSpyApproximation(
-		user->id.value);
-
-	auto lines = QStringList();
-	if (usesApprox) {
-		if (const auto manual = TeleForge::Spy::manualLastSeenForUser(
-				user->id.value)) {
-			lines.push_back(u"Последний раз онлайн (вручную): %1"_q.arg(
-				Ui::FormatDateTime(base::unixtime::parse(*manual))));
-		}
-	}
-	for (const auto &e : events) {
-		if (lines.size() >= 12) {
-			break;
-		}
-		if (!usesApprox && e.kind == 2) {
-			continue;
-		}
-		const auto label = (e.kind == 1)
-			? u"онлайн"_q
-			: (e.kind == 2 ? u"скрыт"_q : u"офлайн"_q);
-		lines.push_back(u"%1 — %2"_q.arg(
-			Ui::FormatDateTime(base::unixtime::parse(e.timestamp)),
-			label));
-	}
-	if (lines.isEmpty()) {
-		return;
-	}
-
-	const auto inner = ::Settings::AddCollapsibleArrowSection(
-		parent,
-		rpl::single(u"История онлайн (%1)"_q.arg(lines.size())),
-		false).inner;
-
-	for (const auto &line : lines) {
-		inner->add(object_ptr<Ui::SettingsButton>(
-			inner,
-			rpl::single(line),
-			st::infoSharedMediaButton));
-	}
-}
-
 not_null<Ui::VerticalLayout*> AddCollapsibleSection(
 		not_null<Ui::VerticalLayout*> parent,
 		const QString &title,
@@ -254,25 +205,6 @@ object_ptr<Ui::RpWidget> SetupTeleForgePeerPanel(
 			SavePeerRow(p, peerStorageId, session);
 		});
 	});
-
-	if (const auto user = peer->asUser()) {
-		AddCollapsibleSection(inner, u"Режим шпиона"_q, false, [&](
-				not_null<Ui::VerticalLayout*> section) {
-			mkToggle(
-				section,
-				u"Отслеживать онлайн этого пользователя"_q,
-				[=] {
-					return TeleForge::Spy::isSpyEnabledForUser(user->id.value);
-				},
-				[=](bool v) {
-					TeleForge::Spy::setSpyTargetEnabled(user->id.value, v);
-					session->showToast(v
-						? u"Отслеживание включено."_q
-						: u"Отслеживание выключено."_q);
-				});
-			AddCollapsibleSpyHistory(section, user);
-		});
-	}
 
 	const auto r = TeleForge::Storage::effectivePerChatSettings(peerStorageId);
 

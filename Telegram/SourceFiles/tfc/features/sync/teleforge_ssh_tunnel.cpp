@@ -9,6 +9,8 @@
 #include <future>
 #include <memory>
 
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
 #include <QtCore/QMap>
 #include <QtCore/QMutex>
 #include <QtCore/QProcess>
@@ -24,6 +26,19 @@ namespace {
 
 constexpr auto kConnectTimeoutMs = 15000;
 constexpr auto kPollIntervalMs = 200;
+
+[[nodiscard]] QString SshProgram() {
+#ifdef Q_OS_WIN
+	const auto systemRoot = qEnvironmentVariable("SystemRoot");
+	if (!systemRoot.isEmpty()) {
+		const auto native = QDir(systemRoot).filePath(u"System32/OpenSSH/ssh.exe"_q);
+		if (QFileInfo(native).isFile()) {
+			return native;
+		}
+	}
+#endif // Q_OS_WIN
+	return u"ssh"_q;
+}
 
 struct RunningTunnel {
 	std::unique_ptr<QProcess> process;
@@ -184,7 +199,7 @@ int EnsureTunnelBlocking(const TunnelConfig &config, QString &error) {
 				.arg(config.sshTarget, config.remoteDbHost)
 				.arg(config.remoteDbPort)
 				.arg(localPort));
-			tunnel->process->start(u"ssh"_q, args);
+			tunnel->process->start(SshProgram(), args);
 			registry.insert(key, tunnel);
 		}
 

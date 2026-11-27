@@ -109,3 +109,6 @@
 [submodule "Telegram/ThirdParty/zxcvbn"]
 	path = Telegram/ThirdParty/zxcvbn
 	url = https://github.com/lavrentijav/zxcvbn-c.git
+[submodule "Telegram/ThirdParty/rlottie"]
+	path = Telegram/ThirdParty/rlottie
+	url = https://github.com/desktop-app/rlottie.git

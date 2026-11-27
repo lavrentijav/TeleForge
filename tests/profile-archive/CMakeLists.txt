@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.16)
+project(profile_archive_test LANGUAGES CXX)
+find_package(OpenSSL REQUIRED)
+enable_testing()
+set(source ../../Telegram/SourceFiles)
+add_executable(profile_archive_test main.cpp
+    ${source}/tfc/features/sync/teleforge_profile_archive.cpp
+    ${source}/tfc/features/sync/teleforge_archive_crypto.cpp)
+target_include_directories(profile_archive_test PRIVATE ${source})
+target_compile_features(profile_archive_test PRIVATE cxx_std_17)
+target_link_libraries(profile_archive_test PRIVATE OpenSSL::Crypto)
+if(WIN32)
+    target_link_libraries(profile_archive_test PRIVATE crypt32 ws2_32)
+endif()
+add_test(NAME profile_archive COMMAND profile_archive_test)

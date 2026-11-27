@@ -1,0 +1,12 @@
+{
+  "fallback": "ru",
+  "strings": {
+    "ArchiveSearchTitle": "Архив с блёстками",
+    "ArchiveSearchPlaceholder": "Найти сохранённое сообщение ✨",
+    "ArchiveSearchWorking": "Ищем… ✨",
+    "ArchiveSearchEmpty": "Ничего не нашлось ♡",
+    "CategoryArchiveSearch": "Архив с блёстками",
+    "LocalAvatarSet": "Поставить милый аватар",
+    "LocalAvatarReset": "Вернуть обычный аватар"
+  }
+}

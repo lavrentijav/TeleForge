@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "tfc/features/ghost/tf_ghost_read.h"
 #include "tfc/features/ghost/tf_ghost_scheduled.h"
 #include "tfc/features/spy/online_tracker.h"
+#include "tfc/features/spy/exact_presence.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "main/main_app_config.h"
@@ -101,6 +102,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "tfc/tf_settings.h"
 #include "tfc/data/messages_storage.h"
+#include "tfc/features/archive/archive_hooks.h"
 #include "tfc/features/filters/filters_controller.h"
 #include "tfc/utils/telegram_helpers.h"
 
@@ -886,6 +888,12 @@ not_null<UserData*> Session::processUser(const MTPUser &data) {
 				}
 			}
 			status = data.vstatus();
+			if (status) {
+				TeleForge::Spy::RecordExactPresence(
+					session().userId().bare,
+					peerToUser(result->id).bare,
+					*status);
+			}
 			if (!minimal) {
 				const auto newUsername = uname;
 				if (data.vusernames()) {
@@ -3112,7 +3120,7 @@ void Session::updateEditedMessage(const MTPMessage &data) {
 			goto proceed;
 		}
 
-		TfMessages::addEditedMessage(existing);
+		TeleForge::Archive::captureEdit(existing);
 	}
 
 	FiltersController::invalidate(existing);
@@ -3647,6 +3655,9 @@ HistoryItem *Session::addNewMessage(
 		NewMessageType type) {
 	const auto peerId = PeerFromMessage(data);
 	if (!peerId || data.type() == mtpc_messageEmpty) {
+		LOG(("OutgoingDiag: history add rejected message=%1 type=%2 no_peer=%3 empty=%4"
+			).arg(id.bare).arg(uint32(data.type())).arg(!peerId
+			).arg(data.type() == mtpc_messageEmpty));
 		return nullptr;
 	}
 
@@ -5125,12 +5136,22 @@ void Session::applyUpdate(const MTPDupdateChatParticipants &update) {
 }
 
 void Session::applyUpdate(const MTPDupdateChatParticipantAdd &update) {
+	TeleForge::Archive::captureFact(
+		_session->userId().bare,
+		update.vuser_id().v,
+		{ TeleForge::Cloud::FactKind::Joined, peerFromChat(update.vchat_id()).value & PeerId::kChatTypeMask, 0, {} },
+		update.vdate().v);
 	if (const auto chat = chatLoaded(update.vchat_id().v)) {
 		ApplyChatUpdate(chat, update);
 	}
 }
 
 void Session::applyUpdate(const MTPDupdateChatParticipantDelete &update) {
+	TeleForge::Archive::captureFact(
+		_session->userId().bare,
+		update.vuser_id().v,
+		{ TeleForge::Cloud::FactKind::Left, peerFromChat(update.vchat_id()).value & PeerId::kChatTypeMask, 0, {} },
+		base::unixtime::now());
 	if (const auto chat = chatLoaded(update.vchat_id().v)) {
 		ApplyChatUpdate(chat, update);
 	}

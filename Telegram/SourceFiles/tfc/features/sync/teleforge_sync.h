@@ -5,6 +5,7 @@
 namespace TeleForge::Sync {
 
 void initialize();
+void scheduleArchiveCatchUp(not_null<Main::Session*> session);
 void scheduleUploadDebounced(not_null<Main::Session*> session);
 void syncNow(not_null<Main::Session*> session, Fn<void(QString message)> done);
 // Pushes the entire local store to the configured cloud backend right now
@@ -27,6 +28,17 @@ void checkRemoteFreshness(
 void ensureSyncChat(
 	not_null<Main::Session*> session,
 	Fn<void(bool ok, QString message)> done = nullptr);
+// Explicit read-only PostgreSQL recovery into a new, separate local staging DB.
+void recoverArchiveToStaging(
+	not_null<Main::Session*> session,
+	Fn<void(bool ok, QString message)> done);
 void setExportKey(const QByteArray &key);
+// Sets the archive passphrase for this session. Loads the account salt from the
+// own-account note, or creates and publishes one on the first device. Until
+// `done(true)`, sync keeps using the legacy per-device key.
+void setArchivePassphrase(
+	not_null<Main::Session*> session,
+	const QByteArray &passphrase,
+	Fn<void(bool ok, QString error)> done = nullptr);
 
 } // namespace TeleForge::Sync

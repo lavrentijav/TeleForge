@@ -143,6 +143,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "tfc/tf_settings.h"
+#include "tfc/ui/tf_ghost_button.h"
+#include "styles/style_tf_icons.h"
+#include "ui/style/style_core_scale.h"
 
 
 namespace HistoryView {
@@ -1311,6 +1314,39 @@ ComposeControls::ComposeControls(
 	if (_st.radius > 0) {
 		_backgroundRect.emplace(_st.radius, _st.bg);
 	}
+
+	// A ghost drawn inside the empty field, instead of a banner or a text
+	// prefix: it disappears as soon as the draft has any text.
+	_ghostFieldIcon = Ui::CreateChild<Ui::RpWidget>(_field.get());
+	_ghostFieldIcon->setAttribute(Qt::WA_TransparentForMouseEvents);
+	const auto ghostIconSize = st::tfGhostIcon.size();
+	_ghostFieldIcon->resize(ghostIconSize);
+	_ghostFieldIcon->paintRequest(
+	) | rpl::on_next([=] {
+		auto p = QPainter(_ghostFieldIcon);
+		st::tfGhostIcon.paint(p, 0, 0, _ghostFieldIcon->width());
+	}, _ghostFieldIcon->lifetime());
+	const auto updateGhostFieldIcon = [=] {
+		_ghostFieldIcon->setVisible(
+			TfSettings::ghost(&session()).isGhostModeActive()
+			&& _field->getLastText().isEmpty());
+		_ghostFieldIcon->move(
+			style::ConvertScale(2),
+			(_field->height() - _ghostFieldIcon->height()) / 2);
+	};
+	TfSettings::ghost(&session()).ghostModeActiveValue(
+	) | rpl::on_next([=](bool) {
+		updateGhostFieldIcon();
+	}, _ghostFieldIcon->lifetime());
+	_field->changes(
+	) | rpl::on_next([=] {
+		updateGhostFieldIcon();
+	}, _ghostFieldIcon->lifetime());
+	_field->sizeValue(
+	) | rpl::on_next([=](QSize) {
+		updateGhostFieldIcon();
+	}, _ghostFieldIcon->lifetime());
+	updateGhostFieldIcon();
 	rpl::combine(
 		replyingToMessageValue(),
 		replyingToMessageExternalValue()
@@ -3481,9 +3517,12 @@ void ComposeControls::updateFieldPlaceholder() {
 	}();
 	_field->setPlaceholder(rpl::combine(
 		_fieldCustomPlaceholder.value(),
-		std::move(normal)
-	) | rpl::map([](const QString &custom, const QString &normal) {
-		return custom.isEmpty() ? normal : custom;
+		std::move(normal),
+		TfSettings::ghost(&session()).ghostModeActiveValue()
+	) | rpl::map([](const QString &custom, const QString &normal, bool ghost) {
+		const auto text = custom.isEmpty() ? normal : custom;
+		// The ghost glyph is painted over the leading gap of the empty field.
+		return ghost ? (u"     "_q + text) : text;
 	}));
 	updateSendButtonType();
 }

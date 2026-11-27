@@ -1,21 +1,10 @@
-// Standalone proof of the archive key model.
-//
-// The passphrase checks run in one process: the passphrase key depends only on
-// the passphrase and the account binding, so a second "device" is simply a
-// second derivation.
-//
-// The device-bound checks need two processes, because the device secret is
-// cached for the lifetime of a process: `device-write` runs with one working
-// directory and saves a bundle, `device-read` runs with another and must fail
-// to open it.
+// Standalone archive crypto checks with independent synthetic device profiles.
 
 #include "tfc/features/sync/teleforge_sync_crypto.h"
 
 #include <QtCore/QByteArray>
 #include <QtCore/QFile>
 
-#include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -30,36 +19,29 @@ void Check(bool ok, const std::string &what) {
 	}
 }
 
-void UseDevice(const char *dir) {
-	setenv("TF_TEST_DIR", dir, 1);
-}
-
-const auto kBundlePath = "/tmp/tf-device-bundle.bin";
-const auto kBinding = QByteArray("286834+79990000000");
+const auto kBundlePath = QStringLiteral("device-bundle.bin");
+const auto kBinding = QByteArray("synthetic-account-a");
+const auto kAccountSalt = QByteArray::fromHex("008829bcdfb013bc899455abcd440012");
 const auto kPlain = QByteArray("telegram message text that must stay private");
 
 int DeviceWrite() {
 	using namespace TeleForge::Sync;
-	UseDevice("/tmp/tf-device-a");
-	SetDefaultKeyMode(KeyMode::DeviceV2, {});
 	const auto key = DeriveSyncKey(DeviceSecret(), {}, kBinding);
-	const auto bundle = EncryptBundleForWrite(kPlain, key);
+	const auto bundle = EncryptBundle(kPlain, key);
 	Check(!bundle.isEmpty(), "device A wrote a bundle");
-	Check(bundle.startsWith(QByteArray("TFSYNC1\0", 8)), "device bundle keeps the v1 header");
+	Check(bundle.startsWith(QByteArray("TFSYNC1\0", 8)), "device bundle uses the TFSYNC1 envelope");
 	auto file = QFile(kBundlePath);
 	if (!file.open(QIODevice::WriteOnly)) {
 		Check(false, "bundle saved to disk");
 		return 1;
 	}
-	file.write(bundle);
-	file.close();
-	Check(true, "bundle saved to disk");
+	Check(file.write(bundle) == bundle.size() && file.flush(),
+		"bundle saved to disk");
 	return g_failures ? 1 : 0;
 }
 
-int DeviceRead() {
+int DeviceRead(bool sameDevice) {
 	using namespace TeleForge::Sync;
-	UseDevice("/tmp/tf-device-b");
 	auto file = QFile(kBundlePath);
 	if (!file.open(QIODevice::ReadOnly)) {
 		Check(false, "bundle loaded from disk");
@@ -71,9 +53,10 @@ int DeviceRead() {
 
 	const auto key = DeriveSyncKey(DeviceSecret(), {}, kBinding);
 	const auto opened = DecryptBundle(bundle, key);
-	Check(!opened.has_value(), "device-bound bundle does not open on another machine");
-	if (opened) {
-		std::cout << "       (decrypted bytes: " << opened->size() << ")\n";
+	if (sameDevice) {
+		Check(opened == kPlain, "device opens its own bundle after restart");
+	} else {
+		Check(!opened.has_value(), "another device cannot open the bundle");
 	}
 	return g_failures ? 1 : 0;
 }
@@ -83,24 +66,13 @@ int PassphraseChecks() {
 
 	const auto passphrase = QByteArray("correct horse battery staple");
 
-	UseDevice("/tmp/tf-device-a");
-	const auto keyA = DeriveAccountKey(passphrase, kBinding);
+	const auto keyA = DeriveAccountKey(passphrase, kAccountSalt);
 	Check(keyA.size() == 32, "passphrase key is 32 bytes");
-
-	const auto salt = AccountSalt(kBinding);
-	SetDefaultKeyMode(KeyMode::AccountArgon2id, salt);
-	const auto bundle = EncryptBundleForWrite(kPlain, keyA);
-	Check(!bundle.isEmpty(), "bundle written");
-	Check(bundle.startsWith(QByteArray("TFSYNC2\0", 8)), "bundle carries the v2 header");
-
-	KeyMode mode = KeyMode::DeviceV2;
-	QByteArray headerSalt;
-	Check(ReadBundleParams(bundle, &mode, &headerSalt), "header is readable");
-	Check(mode == KeyMode::AccountArgon2id, "header records the account mode");
-	Check(headerSalt == salt, "header salt matches the account salt");
-
-	UseDevice("/tmp/tf-device-b");
-	const auto keyB = DeriveAccountKey(passphrase, kBinding);
+	const auto bundle = EncryptBundle(kPlain, keyA);
+	Check(bundle.startsWith(QByteArray("TFSYNC1\0", 8)),
+		"account bundle uses the TFSYNC1 envelope");
+	Check(!bundle.contains(kPlain), "encrypted bytes omit the fixture text");
+	const auto keyB = DeriveAccountKey(passphrase, kAccountSalt);
 	Check(keyA == keyB, "both devices derive the same passphrase key");
 
 	if (const auto opened = DecryptBundle(bundle, keyB)) {
@@ -109,9 +81,29 @@ int PassphraseChecks() {
 		Check(false, "device B decrypts what device A wrote");
 	}
 
-	const auto wrong = DeriveAccountKey(QByteArray("wrong passphrase"), kBinding);
+	const auto wrong = DeriveAccountKey(QByteArray("wrong passphrase"), kAccountSalt);
 	Check(wrong != keyA, "a different passphrase gives a different key");
 	Check(!DecryptBundle(bundle, wrong).has_value(), "wrong passphrase cannot decrypt");
+	Check(!DecryptBundle(bundle, {}).has_value(), "missing key cannot decrypt");
+	Check(DeriveAccountKey({}, kAccountSalt).isEmpty(), "empty passphrase has no key");
+	const auto otherSalt = QByteArray::fromHex("108829bcdfb013bc899455abcd440012");
+	Check(!DecryptBundle(bundle, DeriveAccountKey(passphrase, otherSalt)),
+		"a key from another account salt cannot decrypt");
+	return g_failures ? 1 : 0;
+}
+
+int LegacyChecks() {
+	using namespace TeleForge::Sync;
+	const auto legacyKey = DeriveLegacySyncKey(kBinding);
+	const auto currentKey = DeriveAccountKey(QByteArray("test passphrase"), kAccountSalt);
+	const auto first = kPlain + QByteArray(" first");
+	const auto second = kPlain + QByteArray(" second");
+	const auto firstBundle = EncryptBundle(first, legacyKey);
+	const auto secondBundle = EncryptBundle(second, legacyKey);
+	Check(DecryptBundle(secondBundle, legacyKey) == second, "second legacy fixture is valid");
+	SetLegacySyncKey(legacyKey);
+	Check(DecryptBundle(firstBundle, currentKey) == first, "first pre-v2 bundle opens");
+	Check(DecryptBundle(secondBundle, currentKey) == second, "second pre-v2 bundle opens");
 	return g_failures ? 1 : 0;
 }
 
@@ -122,7 +114,13 @@ int main(int argc, char **argv) {
 	if (mode == "device-write") {
 		return DeviceWrite();
 	} else if (mode == "device-read") {
-		return DeviceRead();
+		return DeviceRead(false);
+	} else if (mode == "device-restart") {
+		return DeviceRead(true);
+	} else if (mode == "legacy") {
+		return LegacyChecks();
+	} else if (!mode.empty()) {
+		return 2;
 	}
 	return PassphraseChecks();
 }

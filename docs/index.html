@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TeleForge — форк Telegram Desktop</title>
+<meta name="description" content="TeleForge — форк Telegram Desktop: синхронизация между устройствами через PostgreSQL, режим призрака, архив пользователей и локальная ИИ-память.">
+<style>
+:root {
+  --bg: #0f1115;
+  --panel: #161a21;
+  --line: #232a34;
+  --fg: #e7ecf3;
+  --muted: #93a0b4;
+  --accent: #5b8cff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.6 -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+}
+.wrap { max-width: 900px; margin: 0 auto; padding: 0 24px 80px; }
+header { padding: 72px 0 40px; }
+h1 { font-size: 42px; line-height: 1.1; margin: 0 0 12px; letter-spacing: -0.02em; }
+h1 span { color: var(--accent); }
+.tagline { font-size: 19px; color: var(--muted); margin: 0; max-width: 620px; }
+h2 { font-size: 22px; margin: 48px 0 16px; }
+p { margin: 0 0 14px; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+.card h3 { margin: 0 0 8px; font-size: 16px; }
+.card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+code {
+  background: #1d232c;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 14px;
+}
+pre {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px;
+  overflow-x: auto;
+}
+pre code { background: none; border: 0; padding: 0; }
+ul { padding-left: 20px; }
+li { margin-bottom: 6px; color: var(--muted); }
+li strong { color: var(--fg); font-weight: 600; }
+footer {
+  margin-top: 64px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+}
+.note {
+  border-left: 3px solid var(--accent);
+  padding: 4px 0 4px 14px;
+  color: var(--muted);
+  font-size: 15px;
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Tele<span>Forge</span></h1>
+  <p class="tagline">Форк Telegram Desktop на C++20/Qt 5.15: свои устройства синхронизируются через PostgreSQL, режим призрака скрывает активность, архив запоминает собеседников, а ИИ работает с локальной памятью.</p>
+</header>
+
+<h2>Что внутри</h2>
+<div class="grid">
+  <div class="card">
+    <h3>Синхронизация через PostgreSQL</h3>
+    <p>Монотонный счётчик <code>seq</code> на сервере, инкрементальная выгрузка и догрузка, <code>LISTEN/NOTIFY</code> с пингом раз в 10 секунд и страховочный опрос раз в 15 минут. Тело сообщения сжимается до шифрования и лежит в базе один раз на уникальный <code>content_hash</code>.</p>
+  </div>
+  <div class="card">
+    <h3>Режим призрака</h3>
+    <p>Подавляет read-квитанции, «онлайн» и прогресс загрузки, показывает состояние иконкой в верхнем баре и тонировкой чата. Действия, которые могут выдать активность, уходят в очередь «сейчас или отложить» с подтверждением.</p>
+  </div>
+  <div class="card">
+    <h3>Архив пользователей</h3>
+    <p>Имена, юзернеймы, био и аватарки с историей изменений. Список строится одним проходом по SQLite, живёт в памяти 10 минут, поиск и сортировка — на клиенте, выдача страницами по 100 строк.</p>
+  </div>
+  <div class="card">
+    <h3>ИИ и память</h3>
+    <p>Локальные или OpenAI-совместимые модели, RAG по собственной памяти с эмбеддингами и реранком на воркере, черновики и автоответы только для явно выбранных чатов.</p>
+  </div>
+  <div class="card">
+    <h3>Шпион</h3>
+    <p>История «был в сети» по каждому пользователю, отдельные цели, ретенция событий и ручная отметка последнего визита.</p>
+  </div>
+  <div class="card">
+    <h3>Сервер без монитора</h3>
+    <p>Отдельный Linux-клиент под systemd и Xvfb, установка через <code>install.sh</code> с проверкой SHA-256, откат на предыдущую сборку и профиль с правами 0700.</p>
+  </div>
+</div>
+
+<h2>Сборка</h2>
+<pre><code>cmake -S . -B out-ninja -G Ninja
+cmake --build out-ninja --target Telegram -j 12
+# результат: out-ninja/bin/TeleForge.exe</code></pre>
+<p class="note">Зависимости — Qt 5.15, MSVC 2022 (или сборка под Linux из <code>packaging/linux/</code>), OpenSSL 3, zlib, libpq и libmariadb. Скрипт-обёртка для Windows: <code>_build_tf.bat</code>.</p>
+
+<h2>Документация</h2>
+<ul>
+  <li><strong><a href="plan.md">plan.md</a></strong> — эпики A–J, вехи M1–M5 и статусы.</li>
+  <li><strong><a href="bugs.md">bugs.md</a></strong> — найденные дефекты с разбором причин и исправлений.</li>
+  <li><strong><a href="sync-update-counter.md">sync-update-counter.md</a></strong> — спецификация счётчика обновлений.</li>
+  <li><strong><a href="../packaging/linux/server/README.md">Linux-сервер</a></strong> — установка, откат, логи, секреты.</li>
+</ul>
+
+<h2>Приватность</h2>
+<p>Синхронизация выключена по умолчанию и включается одним тумблером. Тело сообщений, идентификаторы пиров и эмбеддинги шифруются на устройстве; в базе остаются только слепые HMAC-метки, флаги и даты. Пароли базы и архива хранятся в защищённом хранилище устройства, а не в репозитории. Ключи шифрования никогда не покидают ваши устройства.</p>
+
+<footer>
+  TeleForge Desktop · форк Telegram Desktop и AyuGram · исходники и документация в этом репозитории.
+</footer>
+</div>
+</body>
+</html>

@@ -17,17 +17,40 @@ public:
 	int version;
 };
 
+// Local-only immutable snapshot of the columns stored in the message tables.
+// The source database already stores these fields as plaintext. This journal
+// duplicates them in the same database; it is not an encrypted cloud outbox.
+// The local bootstrap copies existing rows and tracks concurrent source writes.
+// Repeated snapshots are possible, including for the live capture helpers.
+// fakeId is the local source row id, userId is the capturing account id.
+class MessageMutationJournal : public TfMessageBase {
+public:
+	TfId id = 0;
+	std::string eventId;
+	int kind = 0; // 1 = edited, 2 = deleted
+};
+
 namespace TfDatabase {
 
 void initialize();
 
-void addEditedMessage(const EditedMessage &message);
+// Returns false if either the source insert or its journal insert fails.
+bool addEditedMessage(const EditedMessage &message);
 std::vector<EditedMessage> getEditedMessages(TfId userId, TfId dialogId, TfId messageId, TfId minId, TfId maxId, int totalLimit);
 bool hasRevisions(TfId userId, TfId dialogId, TfId messageId);
 
-void addDeletedMessage(const DeletedMessage &message);
+bool addDeletedMessage(const DeletedMessage &message);
+
+// Bumped on every stored deletion so callers can skip a rescan of the whole table.
+[[nodiscard]] unsigned long long deletedMessagesRevision();
 std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId topicId, TfId minId, TfId maxId, int totalLimit, const std::string &searchQuery = "");
 bool hasDeletedMessages(TfId userId, TfId dialogId, TfId topicId);
+
+// Rows stored after a given local row id, oldest first, in pages. Returns the
+// last row id seen (or `after` when there were none). Used to keep the search
+// index complete, including rows that arrived through sync or import.
+TfId forEachDeletedAfter(TfId after, const std::function<void(const TfMessageBase &)> &each);
+TfId forEachEditedAfter(TfId after, const std::function<void(const TfMessageBase &)> &each);
 
 std::vector<RegexFilter> getAllRegexFilters();
 RegexFilter getById(std::vector<char> id);

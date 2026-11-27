@@ -3,7 +3,10 @@
 
 #include "lang_auto.h"
 
+#include "tfc/features/sync/teleforge_bootstrap_config.h"
+#include "tfc/features/sync/teleforge_bootstrap_crypto.h"
 #include "tfc/features/sync/teleforge_sync.h"
+#include "tfc/features/sync/teleforge_sync_watch.h"
 #include "tfc/ui/teleforge_upload_bar.h"
 #include "tfc/features/sync/teleforge_sync_mysql.h"
 #include "tfc/features/sync/teleforge_sync_pg.h"
@@ -20,9 +23,11 @@
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 #include "styles/style_widgets.h"
+#include "ui/boxes/confirm_box.h"
 #include "ui/rp_widget.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/fields/password_input.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/slide_wrap.h"
@@ -35,10 +40,14 @@
 #include <rpl/variable.h>
 
 #include <algorithm>
+#include <memory>
 
 #include <QtGui/QPainter>
 
 #include <QtCore/QDateTime>
+#include <QtCore/QFile>
+#include <QtCore/QPointer>
+#include <QtCore/QSaveFile>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QStringList>
 
@@ -131,6 +140,9 @@ const auto kMeta = BuildHelper({
 }, [](SectionBuilder &builder) {
 	auto ayu = TfSectionBuilder(builder);
 	const auto controller = builder.controller();
+	const auto syncEnabled = std::make_shared<rpl::variable<bool>>(
+		TeleForge::LoadPersonalityCore().value_or(
+			TeleForge::DefaultPersonalityCore()).memorySyncEnabled);
 
 	builder.addSkip();
 	builder.addSubsectionTitle(tr::tf_SyncDevicesSection());
@@ -148,6 +160,8 @@ const auto kMeta = BuildHelper({
 			p.memorySyncEnabled = v;
 			p.updatedAt = QDateTime::currentDateTimeUtc();
 			TeleForge::PersistPersonalityCore(p);
+			*syncEnabled = v;
+			TeleForge::Sync::RestartWatcher(&controller->session());
 			if (v) {
 				TeleForge::Sync::ensureSyncChat(
 					&controller->session(),
@@ -157,6 +171,7 @@ const auto kMeta = BuildHelper({
 			}
 		},
 	});
+	builder.addDividerText(tr::tf_SyncEnableHint());
 
 	builder.add([&](const BuildContext &ctx) {
 		v::match(ctx, [&](const WidgetContext &wctx) {
@@ -230,6 +245,25 @@ const auto kMeta = BuildHelper({
 						TeleForge::PersistPersonalityCore(p);
 					});
 			});
+
+			AddSettingsHint(c, rpl::combine(
+				provider->value(),
+				syncEnabled->value()) | rpl::map([](int backend, bool enabled) {
+				if (!enabled) {
+					return tr::tf_SyncStatusDisabled(tr::now);
+				}
+#ifndef TELEFORGE_WITH_POSTGRES
+				if (backend == 1) {
+					return tr::tf_SyncStatusUnsupported(tr::now);
+				}
+#endif // TELEFORGE_WITH_POSTGRES
+#ifndef TELEFORGE_WITH_MYSQL
+				if (backend == 2) {
+					return tr::tf_SyncStatusUnsupported(tr::now);
+				}
+#endif // TELEFORGE_WITH_MYSQL
+				return tr::tf_SyncStatusEnabled(tr::now);
+			}));
 
 			// --- PostgreSQL version (shown only for PostgreSQL) ---
 			const auto versionWrap = c->add(
@@ -334,14 +368,26 @@ const auto kMeta = BuildHelper({
 					rpl::single(tr::tf_SyncUserPlaceholder(tr::now)),
 					TextWithTags{ parsed.user }),
 				st::boxRowPadding);
-			const auto password = inner->add(
-				object_ptr<Ui::InputField>(
-					inner,
+			const auto addPassword = [=](QString placeholder, QString value) {
+				auto wrap = object_ptr<Ui::RpWidget>(inner);
+				const auto raw = wrap.data();
+				const auto field = Ui::CreateChild<Ui::PasswordInput>(
+					raw,
 					st::defaultInputField,
-					Ui::InputField::Mode::SingleLine,
-					rpl::single(tr::tf_SyncPasswordPlaceholder(tr::now)),
-					TextWithTags{ parsed.password }),
-				st::boxRowPadding);
+					rpl::single(std::move(placeholder)),
+					value);
+				field->heightValue() | rpl::on_next([=](int height) {
+					raw->resize(raw->width(), height);
+				}, field->lifetime());
+				raw->widthValue() | rpl::on_next([=](int width) {
+					field->resize(width, field->height());
+				}, field->lifetime());
+				inner->add(std::move(wrap), st::boxRowPadding);
+				return field;
+			};
+			const auto password = addPassword(
+				tr::tf_SyncPasswordPlaceholder(tr::now),
+				parsed.password);
 
 			const auto collect = [=] {
 				return ParsedConn{
@@ -360,9 +406,11 @@ const auto kMeta = BuildHelper({
 			save->setClickedCallback([=] {
 				auto p = TeleForge::LoadPersonalityCore().value_or(
 					TeleForge::DefaultPersonalityCore());
+				p.cloudBackend = provider->current();
 				p.pgConnString = ComposeConnString(collect());
 				p.updatedAt = QDateTime::currentDateTimeUtc();
 				TeleForge::PersistPersonalityCore(p);
+				TeleForge::Sync::RestartWatcher(&controller->session());
 				controller->showToast(tr::tf_SyncConnectionSaved(tr::now));
 			});
 
@@ -384,6 +432,230 @@ const auto kMeta = BuildHelper({
 				} else {
 					TeleForge::Sync::PgTestConnection(text, cb);
 				}
+			});
+
+			const auto archivePassword = addPassword(
+				tr::tf_SyncArchivePlaceholder(tr::now),
+				QString());
+			const auto archiveSave = inner->add(
+				object_ptr<Ui::SettingsButton>(
+					inner,
+					tr::tf_SyncArchiveSave(),
+					st::settingsButtonNoIcon));
+			archiveSave->setClickedCallback([=] {
+				const auto passphrase = archivePassword->getLastText()
+					.trimmed()
+					.toUtf8();
+				if (passphrase.isEmpty()) {
+					return;
+				}
+				TeleForge::Sync::setArchivePassphrase(
+					&controller->session(),
+					passphrase,
+					[=](bool ok, QString error) {
+						controller->showToast(ok
+							? tr::tf_SyncArchiveSaved(tr::now)
+							: (error.isEmpty()
+								? tr::tf_SyncArchiveFailed(tr::now)
+								: error));
+					});
+			});
+
+			AddSettingsHint(inner, rpl::single(u"Bootstrap export uses the connection fields and archive passphrase above; SSH settings are not included. Bootstrap files require verified TLS, but these settings do not configure or verify TLS. Import can fill the connection fields after confirmation; save separately to persist them."_q));
+			const auto bootstrapExport = inner->add(
+				object_ptr<Ui::SettingsButton>(
+					inner,
+					rpl::single(u"Export encrypted bootstrap file"_q),
+					st::settingsButtonNoIcon));
+			const auto bootstrapImport = inner->add(
+				object_ptr<Ui::SettingsButton>(
+					inner,
+					rpl::single(u"Import encrypted bootstrap file"_q),
+					st::settingsButtonNoIcon));
+			const auto alive = QPointer<QWidget>(inner);
+			const auto recoveryWrap = inner->add(
+				object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
+					inner,
+					object_ptr<Ui::SettingsButton>(
+						inner,
+						rpl::single(u"Recover PostgreSQL archive to staging"_q),
+						st::settingsButtonNoIcon)));
+			recoveryWrap->toggleOn(provider->value() | rpl::map([](int b) {
+				return b == 1;
+			}));
+			recoveryWrap->finishAnimating();
+			const auto weakController = base::make_weak(controller);
+			recoveryWrap->entity()->setClickedCallback([=] {
+				controller->show(Ui::MakeConfirmBox({
+					.text = u"Read the archive for this account from the saved PostgreSQL connection using the saved archive key? Recovered events are stored unencrypted in a separate local staging file. Nothing will be merged into the live database."_q,
+					.confirmed = [=](Fn<void()> &&close) {
+						const auto guard = weakController;
+						const auto page = alive;
+						close();
+						if (!page || !guard) return;
+						guard->showToast(u"Starting archive recovery…"_q);
+						TeleForge::Sync::recoverArchiveToStaging(
+							&guard->session(),
+							[guard](bool ok, QString message) {
+								if (!guard) return;
+								guard->show(Ui::MakeInformBox(ok
+									? std::move(message)
+									: u"Recovery did not complete.\n\n%1"_q.arg(message)));
+							});
+					},
+					.confirmText = rpl::single(u"Recover to staging"_q),
+				}));
+			});
+			bootstrapExport->setClickedCallback([=] {
+				namespace Config = TeleForge::Sync::BootstrapConfig;
+				namespace Crypto = TeleForge::Sync::BootstrapCrypto;
+				const auto portText = port->getLastText().trimmed();
+				auto portOk = false;
+				const auto portValue = portText.toUInt(&portOk);
+				const auto passphrase = archivePassword->getLastText().trimmed().toUtf8();
+				if ((provider->current() != 1 && provider->current() != 2)
+					|| !portOk || !portValue || portValue > 65535 || passphrase.isEmpty()) {
+					controller->showToast(u"Enter a valid port and archive passphrase."_q);
+					return;
+				}
+				auto config = Config::External();
+				config.engine = (provider->current() == 2)
+					? Config::External::Engine::MySQL
+					: Config::External::Engine::PostgreSQL;
+				config.host = host->getLastText().trimmed().toUtf8().toStdString();
+				config.port = uint16_t(portValue);
+				config.database = db->getLastText().trimmed().toUtf8().toStdString();
+				config.user = user->getLastText().trimmed().toUtf8().toStdString();
+				config.password = password->getLastText().toUtf8().toStdString();
+				auto plaintext = Config::Serialize(Config::Config(std::move(config)));
+				if (!plaintext) {
+					controller->showToast(u"Invalid bootstrap connection fields."_q);
+					return;
+				}
+				crl::async([=, plaintext = std::move(*plaintext), pass = passphrase.toStdString()] {
+					auto envelope = Crypto::Encrypt(plaintext, pass);
+					crl::on_main([=, envelope = std::move(envelope)] {
+						if (!alive) return;
+						if (!envelope) {
+							controller->showToast(u"Bootstrap encryption failed."_q);
+							return;
+						}
+						FileDialog::GetWritePath(
+							Core::App().getFileDialogParent(),
+							u"Export encrypted bootstrap file"_q,
+							u"Bootstrap files (*.tfboot);;"_q + FileDialog::AllFilesFilter(),
+							QString(),
+							[=](QString &&path) {
+								if (!alive || path.isEmpty()) return;
+								crl::async([=] {
+									auto file = QSaveFile(path);
+									const auto ok = file.open(QIODevice::WriteOnly)
+										&& file.write(envelope->data(), qint64(envelope->size())) == qint64(envelope->size())
+										&& file.commit();
+									crl::on_main([=] {
+										if (alive) controller->showToast(ok
+											? u"Encrypted bootstrap file exported."_q
+											: u"Could not write bootstrap file."_q);
+									});
+								});
+							});
+					});
+				});
+			});
+			bootstrapImport->setClickedCallback([=] {
+				namespace Config = TeleForge::Sync::BootstrapConfig;
+				namespace Crypto = TeleForge::Sync::BootstrapCrypto;
+				if (archivePassword->getLastText().trimmed().isEmpty()) {
+					controller->showToast(u"Enter the archive passphrase."_q);
+					return;
+				}
+				FileDialog::GetOpenPath(
+					Core::App().getFileDialogParent(),
+					u"Import encrypted bootstrap file"_q,
+					u"Bootstrap files (*.tfboot);;"_q + FileDialog::AllFilesFilter(),
+					[=](const FileDialog::OpenResult &result) {
+						if (!alive) return;
+						if (result.paths.size() != 1 || !result.remoteContent.isEmpty()) {
+							controller->showToast(u"Choose a local bootstrap file."_q);
+							return;
+						}
+						const auto pass = archivePassword->getLastText().trimmed().toUtf8().toStdString();
+						if (pass.empty()) {
+							controller->showToast(u"Enter the archive passphrase."_q);
+							return;
+						}
+						const auto path = result.paths.front();
+						crl::async([=] {
+							constexpr auto kMaxEnvelope = 16 * 1024 * 1024 + 51;
+							auto file = QFile(path);
+							auto config = std::optional<Config::Config>();
+							if (file.open(QIODevice::ReadOnly)) {
+								const auto bytes = file.read(kMaxEnvelope + 1);
+								if (file.error() == QFileDevice::NoError && bytes.size() <= kMaxEnvelope) {
+									const auto plain = Crypto::Decrypt(
+										std::string_view(bytes.constData(), size_t(bytes.size())), pass);
+									if (plain) config = Config::Parse(*plain);
+								}
+							}
+							crl::on_main([=, config = std::move(config)] {
+								if (!alive) return;
+								if (!config) {
+									controller->showToast(u"Could not verify bootstrap file or passphrase."_q);
+									return;
+								}
+								const auto external = std::get_if<Config::External>(&*config);
+								if (!external) {
+									controller->showToast(u"Local SQLite bootstrap configurations are not supported here."_q);
+									return;
+								}
+								const auto mysql = external->engine == Config::External::Engine::MySQL;
+								const auto decode = [](const std::string &value) {
+									return QString::fromUtf8(value.data(), int(value.size()));
+								};
+								const auto representable = [&](const std::string &value) {
+									const auto text = decode(value);
+									return text.toUtf8().toStdString() == value
+										&& !text.contains(QRegularExpression(mysql
+											? u"[\\s;]"_q
+											: u"[\\s;'\\\\]"_q));
+								};
+								if (!representable(external->host)
+									|| !representable(external->database)
+									|| !representable(external->user)
+									|| !representable(external->password)) {
+									controller->showToast(u"Bootstrap fields cannot be represented safely by the current connection settings."_q);
+									return;
+								}
+								const auto imported = ParsedConn{
+									.host = decode(external->host),
+									.port = QString::number(external->port),
+									.db = decode(external->database),
+									.user = decode(external->user),
+									.password = decode(external->password),
+								};
+								controller->show(Ui::MakeConfirmBox({
+									.text = mysql
+										? u"Replace the editable connection fields with the imported MySQL settings?"_q
+										  u" Changes are not saved or connected automatically. TLS and any certificate reference are not configured; verify TLS separately."_q
+										: u"Replace the editable connection fields with the imported PostgreSQL settings?"_q
+										  u" Changes are not saved or connected automatically. TLS and any certificate reference are not configured; verify TLS separately."_q,
+									.confirmed = [=](Fn<void()> &&close) {
+										if (alive) {
+											*provider = mysql ? 2 : 1;
+											host->setText(imported.host);
+											port->setText(imported.port);
+											db->setText(imported.db);
+											user->setText(imported.user);
+											password->setText(imported.password);
+											controller->showToast(u"Connection fields filled. Save to persist them."_q);
+										}
+										close();
+									},
+									.confirmText = rpl::single(u"Fill fields"_q),
+								}));
+							});
+						});
+					});
 			});
 
 			const auto exportAll = inner->add(

@@ -2,6 +2,12 @@
 
 #include "lang_auto.h"
 
+#include "mainwindow.h"
+#include "main/main_session.h"
+#include "tfc/ui/ghost_online_warn.h"
+#include "ui/widgets/buttons.h"
+#include "window/window_session_controller.h"
+
 #include "tfc/tf_settings.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/labels.h"
@@ -30,6 +36,15 @@ GhostOnlineBar::GhostOnlineBar(
 		widget,
 		tr::tf_GhostOnlineWarnBar(),
 		st::historyTranslateLabel);
+	const auto queue = Ui::CreateChild<Ui::LinkButton>(widget, u"Queue"_q);
+	queue->setClickedCallback([=] {
+		for (const auto &controller : session->windows()) {
+			if (controller->widget()->window() == parent->window()) {
+				showQueue(controller);
+				return;
+			}
+		}
+	});
 	const auto icon = Ui::CreateChild<Ui::RpWidget>(widget);
 	label->setAttribute(Qt::WA_TransparentForMouseEvents);
 	icon->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -40,29 +55,32 @@ GhostOnlineBar::GhostOnlineBar(
 	}, icon->lifetime());
 
 	const auto updateGeometry = [=] {
-		const auto full = _wrap.width() - icon->width();
+		const auto full = _wrap.width() - icon->width() - queue->width();
 		const auto skip = st::semiboldFont->spacew * 2;
 		const auto natural = label->textMaxWidth();
-		const auto top = (_wrap.height() - label->height()) / 2;
-		const auto available = full - 2 * skip;
+		const auto top = (widget->height() - label->height()) / 2;
+		const auto available = std::max(0, full - 3 * skip);
+		queue->moveToRight(skip, (widget->height() - queue->height()) / 2);
 		label->resizeToWidth(std::min(natural, available));
 		label->moveToLeft((full - label->width()) / 2 + icon->width(), top);
 		icon->move(
 			label->x() - icon->width() - skip / 2,
-			(_wrap.height() - icon->height()) / 2);
+			(widget->height() - icon->height()) / 2);
 	};
 
-	_wrap.sizeValue() | rpl::on_next([=](QSize) {
+	widget->sizeValue() | rpl::on_next([=](QSize) {
 		updateGeometry();
 	}, lifetime());
 
-	TfSettings::ghost(session).ghostModeActiveValue(
-	) | rpl::on_next([=](bool active) {
-		if (active) {
-			_wrap.show(anim::type::normal);
-		} else {
-			_wrap.hide(anim::type::normal);
-		}
+	rpl::combine(
+		TfSettings::ghost(session).ghostModeActiveValue(),
+		hasQueuedActions(session)
+	) | rpl::on_next([=](bool active, bool pending) {
+		label->setVisible(active);
+		// The banner is gone for good: the ghost state is shown by the top-bar
+		// ghost button and by the tinted wallpaper, and pending actions are
+		// opened from the queue button next to it.
+		_wrap.hide(anim::type::instant);
 	}, lifetime());
 }
 

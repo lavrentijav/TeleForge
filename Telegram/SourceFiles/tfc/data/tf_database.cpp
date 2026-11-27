@@ -5,14 +5,21 @@
 //
 // Copyright @Radolyn, 2026
 #include "tfc/data/tf_database.h"
+#include "tfc/features/archive/archive_search_service.h"
 
 #include "tfc/data/tf_content_hash.h"
+#include "tfc/data/tf_journal_bootstrap.h"
 #include "tfc/data/entities.h"
 #include "tfc/features/teleforge/teleforge_unified_db.h"
 #include "base/unixtime.h"
 #include "logs.h"
 
+#include <QtCore/QCoreApplication>
 #include <QtCore/QFile>
+#include <QtCore/QTimer>
+#include <QtCore/QUuid>
+
+#include <atomic>
 
 #include <map>
 #include <set>
@@ -49,100 +56,76 @@ struct Tx {
 	decltype(db()) &store;
 	bool committed = false;
 };
-}
-
-namespace TfMigrations {
-
-void migrateToV1(decltype(db()) &store) {
-	// drop RegexFilter table as we've added primary_key()
-	try {
-		store.drop_table_if_exists("RegexFilter");
-		LOG(("Migration to V1 successful."));
-	} catch (const std::exception &ex) {
-		LOG(("Migration to V1 failed: %1").arg(ex.what()));
+template <typename Message, typename ComputeHash>
+void BackfillContentHashes(decltype(db()) &store, ComputeHash compute) {
+	for (auto &row : store.get_all<Message>(
+			where(column<Message>(&Message::contentHash) == std::string()))) {
+		row.contentHash = compute(row);
+		store.update(row);
 	}
 }
 
-void migrateToV2(decltype(db()) &store) {
-	try {
-		for (auto &row : store.get_all<EditedMessage>()) {
-			if (row.contentHash.empty()) {
-				row.contentHash = TfContentHash::ComputeEdited(row);
-				store.update(row);
-			}
-		}
-		for (auto &row : store.get_all<DeletedMessage>()) {
-			if (row.contentHash.empty()) {
-				row.contentHash = TfContentHash::ComputeDeleted(row);
-				store.update(row);
-			}
-		}
-		LOG(("Migration to V2 successful."));
-	} catch (const std::exception &ex) {
-		LOG(("Migration to V2 failed: %1").arg(ex.what()));
-	}
-}
-
-}
-
-void runMigrations(decltype(db()) &store) {
-	constexpr int kLatestVersion = 2;
-
-	const std::map<int, Fn<void(decltype(db()) &)>> migrations = {
-		{1, TfMigrations::migrateToV1},
-		{2, TfMigrations::migrateToV2},
-	};
-
-	int currentVersion = 0;
-	try {
-		if (auto versionRow = store.get_pointer<TfDataSchemaVersion>(1)) {
-			currentVersion = versionRow->version;
-		} else {
-			store.insert(TfDataSchemaVersion{1, 0});
-		}
-	} catch (...) {
-		LOG(("No TfDataSchemaVersion, assuming 0"));
-		store.insert(TfDataSchemaVersion{1, 0});
-	}
-
-	if (currentVersion >= kLatestVersion) {
-		LOG(("Ayu message store schema is ok"));
+void RunMigrations(decltype(db()) &store) {
+	constexpr auto kLatestVersion = 3;
+	auto tx = Tx(store);
+	const auto version = store.get_pointer<TfDataSchemaVersion>(1);
+	if (version && version->version >= kLatestVersion) {
+		tx.commit();
 		return;
 	}
 
-	LOG(("Ayu message store version: %1. Latest version: %2.").arg(currentVersion).arg(kLatestVersion));
-
-	for (int v = currentVersion + 1; v <= kLatestVersion; ++v) {
-		if (migrations.contains(v)) {
-			try {
-				LOG(("Ayu migration for version: %1").arg(v));
-				store.begin_transaction();
-
-				migrations.at(v)(store);
-
-				store.update_all(set(c(&TfDataSchemaVersion::version) = v), where(c(&TfDataSchemaVersion::id) == 1));
-				store.commit();
-				LOG(("Applied Ayu migration for version: %1.").arg(v));
-			} catch (...) {
-				store.rollback();
-				LOG(("Failed to apply Ayu migration for version: %1.").arg(v));
-				return;
-			}
-		}
-	}
+	// The unified schema already manages RegexFilter's primary key.
+	// Retry the hash backfill for V2 profiles, which could record success
+	// even when updating the message rows failed.
+	BackfillContentHashes<EditedMessage>(store, TfContentHash::ComputeEdited);
+	BackfillContentHashes<DeletedMessage>(store, TfContentHash::ComputeDeleted);
+	store.replace(TfDataSchemaVersion{ 1, kLatestVersion });
+	tx.commit();
+	LOG(("Ayu message store migrated to version %1").arg(kLatestVersion));
 }
+
+void ContinueJournalBootstrap(const std::string &path, bool installed) {
+	using namespace TfDatabase::JournalBootstrap;
+	auto delay = 10;
+	try {
+		sqlite3 *raw = nullptr;
+		const auto result = sqlite3_open_v2(
+			path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+		const auto connection = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(
+			raw, sqlite3_close);
+		Check(raw, result);
+		// Do not wait for a busy writer on the application thread.
+		if (!installed) {
+			Install(raw);
+			installed = true;
+		} else if (!Step(raw)) {
+			return;
+		}
+	} catch (const std::exception &ex) {
+		LOG(("Message journal bootstrap will retry: %1").arg(ex.what()));
+		delay = 5000;
+		installed = false;
+	}
+	QTimer::singleShot(delay, QCoreApplication::instance(), [=] {
+		ContinueJournalBootstrap(path, installed);
+	});
+}
+
+} // namespace
 
 namespace TfDatabase {
 
 void initialize() {
 	try {
-		runMigrations(db());
+		RunMigrations(db());
 	} catch (const std::exception &ex) {
 		LOG(("Ayu message store migration failed: %1").arg(ex.what()));
-	}
-}
+			}
+			ContinueJournalBootstrap(
+				TeleForge::Storage::databasePath().toUtf8().toStdString(), false);
+		}
 
-void addEditedMessage(const EditedMessage &message) {
+bool addEditedMessage(const EditedMessage &message) {
 	try {
 		auto row = message;
 		if (row.contentHash.empty()) {
@@ -150,9 +133,17 @@ void addEditedMessage(const EditedMessage &message) {
 		}
 		auto tx = Tx(db());
 		db().insert(row);
+		row.fakeId = db().last_insert_rowid();
+		MessageMutationJournal event;
+		static_cast<TfMessageBase&>(event) = row;
+		event.eventId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+		event.kind = 1;
+		db().insert(event);
 		tx.commit();
-	} catch (std::exception &ex) {
-		LOG(("Failed to save edited message for some reason: %1").arg(ex.what()));
+		return true;
+	} catch (const std::exception &ex) {
+		LOG(("Failed to save edited message and journal: %1").arg(ex.what()));
+		return false;
 	}
 }
 
@@ -187,7 +178,11 @@ bool hasRevisions(TfId userId, TfId dialogId, TfId messageId) {
 	}
 }
 
-void addDeletedMessage(const DeletedMessage &message) {
+namespace {
+std::atomic<unsigned long long> gDeletedRevision{ 0 };
+} // namespace
+
+bool addDeletedMessage(const DeletedMessage &message) {
 	try {
 		auto row = message;
 		if (row.contentHash.empty()) {
@@ -195,10 +190,23 @@ void addDeletedMessage(const DeletedMessage &message) {
 		}
 		auto tx = Tx(db());
 		db().insert(row);
+		row.fakeId = db().last_insert_rowid();
+		MessageMutationJournal event;
+		static_cast<TfMessageBase&>(event) = row;
+		event.eventId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+		event.kind = 2;
+		db().insert(event);
 		tx.commit();
-	} catch (std::exception &ex) {
-		LOG(("Failed to save edited message for some reason: %1").arg(ex.what()));
+		gDeletedRevision.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	} catch (const std::exception &ex) {
+		LOG(("Failed to save deleted message and journal: %1").arg(ex.what()));
+		return false;
 	}
+}
+
+unsigned long long deletedMessagesRevision() {
+	return gDeletedRevision.load(std::memory_order_relaxed);
 }
 
 std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId topicId, TfId minId, TfId maxId, int totalLimit, const std::string &searchQuery) {
@@ -214,6 +222,30 @@ std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId 
 			order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(),
 			limit(totalLimit)
 		);
+	}
+
+	// Word search with morphology (any form of a word finds any other). If the
+	// index cannot be used, fall back to the plain substring match below.
+	try {
+		const auto ids = TeleForge::Archive::SearchService::deletedMessageIds(userId, dialogId, searchQuery);
+		if (ids.empty()) {
+			return {};
+		}
+		auto messageIds = std::vector<int>(ids.begin(), ids.end());
+		return db().get_all<DeletedMessage>(
+			where(
+				column<DeletedMessage>(&DeletedMessage::userId) == userId and
+				column<DeletedMessage>(&DeletedMessage::dialogId) == dialogId and
+				(column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0) and
+				(column<DeletedMessage>(&DeletedMessage::messageId) > minId or minId == 0) and
+				(column<DeletedMessage>(&DeletedMessage::messageId) < maxId or maxId == 0) and
+				in(column<DeletedMessage>(&DeletedMessage::messageId), messageIds)
+			),
+			order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(),
+			limit(totalLimit)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("TeleForge search: falling back to substring match: %1").arg(ex.what()));
 	}
 
 	std::string escaped;
@@ -237,6 +269,40 @@ std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId 
 		order_by(column<DeletedMessage>(&DeletedMessage::messageId)).desc(),
 		limit(totalLimit)
 	);
+}
+
+TfId forEachDeletedAfter(TfId after, const std::function<void(const TfMessageBase &)> &each) {
+	auto last = after;
+	for (;;) {
+		auto rows = db().get_all<DeletedMessage>(
+			where(column<DeletedMessage>(&DeletedMessage::fakeId) > last),
+			order_by(column<DeletedMessage>(&DeletedMessage::fakeId)),
+			limit(500));
+		for (const auto &row : rows) {
+			each(row);
+			last = row.fakeId;
+		}
+		if (rows.size() < 500) {
+			return last;
+		}
+	}
+}
+
+TfId forEachEditedAfter(TfId after, const std::function<void(const TfMessageBase &)> &each) {
+	auto last = after;
+	for (;;) {
+		auto rows = db().get_all<EditedMessage>(
+			where(column<EditedMessage>(&EditedMessage::fakeId) > last),
+			order_by(column<EditedMessage>(&EditedMessage::fakeId)),
+			limit(500));
+		for (const auto &row : rows) {
+			each(row);
+			last = row.fakeId;
+		}
+		if (rows.size() < 500) {
+			return last;
+		}
+	}
 }
 
 bool hasDeletedMessages(TfId userId, TfId dialogId, TfId topicId) {
@@ -549,6 +615,8 @@ void insertGhostReadBatch(const std::vector<GhostReadMessage> &rows) {
 			}
 		}
 		auto tx = Tx(db());
+		auto fresh = std::vector<GhostReadMessage>();
+		fresh.reserve(rows.size());
 		for (const auto &row : rows) {
 			const auto key = std::make_tuple(row.accountId, row.peerId, row.msgId);
 			if (const auto i = known.find(key); i != end(known)) {
@@ -563,7 +631,13 @@ void insertGhostReadBatch(const std::vector<GhostReadMessage> &rows) {
 				continue;
 			}
 			known.emplace(key, row);
-			db().insert(row);
+			fresh.push_back(row);
+		}
+		// One multi-row statement instead of a statement per message: the queue
+		// is drained in batches, so this is the difference between N round trips
+		// through the sqlite wrapper and one.
+		if (!fresh.empty()) {
+			db().insert_range(fresh.begin(), fresh.end());
 		}
 		tx.commit();
 	} catch (const std::exception &ex) {

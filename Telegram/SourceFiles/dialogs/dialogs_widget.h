@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_peer_search.h"
 #include "base/timer.h"
 #include "dialogs/dialogs_key.h"
+#include "tfc/ui/tf_ghost_button.h"
 #include "window/section_widget.h"
 #include "ui/controls/swipe_handler_data.h"
 #include "ui/effects/animations.h"
@@ -344,6 +345,8 @@ private:
 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _jumpToDate;
 	object_ptr<Ui::CrossButton> _cancelSearch;
 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _lockUnlock;
+	object_ptr<TfUi::GhostButton> _ghostToggle;
+	object_ptr<TfUi::GhostButton> _ghostQueue;
 
 	std::unique_ptr<Ui::MoreChatsBar> _moreChatsBar;
 

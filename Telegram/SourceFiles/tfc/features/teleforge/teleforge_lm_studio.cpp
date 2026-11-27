@@ -1,9 +1,13 @@
 #include "tfc/features/teleforge/teleforge_lm_studio.h"
 
 #include "tfc/features/plugins/plugin_tool_registry.h"
+#include "tfc/features/teleforge/teleforge_core.h"
 #include "tfc/features/teleforge/teleforge_llama_runtime.h"
+#include "tfc/features/teleforge/teleforge_openai_models.h"
+#include "tfc/features/teleforge/teleforge_prompt_builder.h"
 
 #include "base/invoke_queued.h"
+#include "logs.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QJsonArray>
@@ -18,12 +22,32 @@
 namespace TeleForge {
 namespace {
 
-[[nodiscard]] QString NormalizeBaseUrl(QString url) {
-	url = url.trimmed();
-	while (url.endsWith('/')) {
-		url.chop(1);
+// Servers report a failure as an object, a bare string, or a top-level message.
+[[nodiscard]] QString ServerErrorMessage(const QJsonObject &root) {
+	const auto error = root.value(QStringLiteral("error"));
+	if (error.isObject()) {
+		const auto object = error.toObject();
+		const auto message = object.value(
+			QStringLiteral("message")).toString().trimmed();
+		if (!message.isEmpty()) {
+			const auto type = object.value(
+				QStringLiteral("type")).toString().trimmed();
+			return type.isEmpty()
+				? message
+				: (type + QStringLiteral(": ") + message);
+		}
+		if (!object.isEmpty()) {
+			return QString::fromUtf8(QJsonDocument(object).toJson(
+				QJsonDocument::Compact));
+		}
+	} else if (error.isString()) {
+		const auto text = error.toString().trimmed();
+		if (!text.isEmpty()) {
+			return text;
+		}
 	}
-	return url;
+	const auto topLevel = root.value(QStringLiteral("message"));
+	return topLevel.isString() ? topLevel.toString().trimmed() : QString();
 }
 
 } // namespace
@@ -34,7 +58,7 @@ LmStudioBridge &LmStudioBridge::instance() {
 }
 
 void LmStudioBridge::setBaseUrl(const QString &baseUrl) {
-	const auto normalized = NormalizeBaseUrl(baseUrl);
+	const auto normalized = NormalizeOpenAiBaseUrl(baseUrl);
 	_baseUrl = normalized.isEmpty()
 		? QStringLiteral("http://127.0.0.1:1234")
 		: normalized;
@@ -57,7 +81,7 @@ bool LmStudioBridge::nativeChatEnabled() const {
 }
 
 QString LmStudioBridge::chatCompletionsUrl() const {
-	return _baseUrl + QStringLiteral("/v1/chat/completions");
+	return OpenAiEndpointUrl(_baseUrl, u"chat/completions"_q);
 }
 
 void LmStudioBridge::requestChatCompletion(
@@ -66,7 +90,7 @@ void LmStudioBridge::requestChatCompletion(
 		ErrorCallback onError,
 		const LmStudioRequestOptions &options) {
 	if (_nativeChat) {
-		const auto msgs = messages;
+		const auto msgs = Prompt::NormalizeChatMessages(messages);
 		const auto opt = options;
 		const auto succ = std::move(onSuccess);
 		const auto err = std::move(onError);
@@ -105,67 +129,25 @@ void LmStudioBridge::requestChatCompletion(
 		return;
 	}
 
-	auto payload = QJsonObject{
-		{ "model", options.model.isEmpty() ? QString("local-model") : options.model },
-		{ "temperature", options.temperature },
-		{ "max_tokens", options.maxTokens },
-		{ "messages", messages },
-	};
-	const auto tools = Plugins::PluginToolsForInference();
-	if (!tools.isEmpty()) {
-		payload.insert(QStringLiteral("tools"), tools);
-	}
-
-	auto request = QNetworkRequest(QUrl(chatCompletionsUrl()));
-	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-	if (!_apiKey.isEmpty()) {
-		request.setRawHeader(
-			"Authorization",
-			QByteArrayLiteral("Bearer ") + _apiKey.toUtf8());
-	}
-	const auto reply = _manager.post(
-		request,
-		QJsonDocument(payload).toJson(QJsonDocument::Compact));
-
-	QObject::connect(reply, &QNetworkReply::finished, [
-			reply,
-			onSuccess = std::move(onSuccess),
-			onError = std::move(onError)] {
-		if (reply->error() != QNetworkReply::NoError) {
-			if (onError) {
-				onError(reply->errorString());
+	// Plugin tools used to ride along with every completion; a server whose
+	// model cannot call them aborts the whole request, so they follow the switch.
+	postChatMessage(
+		messages,
+		AreToolsEnabled() ? Plugins::PluginToolsForInference() : QJsonArray(),
+		[onSuccess = std::move(onSuccess), onError](
+				const QJsonObject &message) {
+			const auto content = message.value("content").toString();
+			if (content.isEmpty()) {
+				if (onError) {
+					onError("LM Studio returned an empty content field.");
+				}
+			} else if (onSuccess) {
+				onSuccess(content);
 			}
-			reply->deleteLater();
-			return;
-		}
-
-		const auto document = QJsonDocument::fromJson(reply->readAll());
-		const auto root = document.object();
-		const auto choices = root.value("choices").toArray();
-		if (choices.isEmpty()) {
-			if (onError) {
-				onError("LM Studio returned an empty choices array.");
-			}
-			reply->deleteLater();
-			return;
-		}
-
-		const auto content = choices[0].toObject()
-			.value("message").toObject()
-			.value("content").toString();
-		if (content.isEmpty()) {
-			if (onError) {
-				onError("LM Studio returned an empty content field.");
-			}
-			reply->deleteLater();
-			return;
-		}
-
-		if (onSuccess) {
-			onSuccess(content);
-		}
-		reply->deleteLater();
-	});
+		},
+		std::move(onError),
+		options,
+		true);
 }
 
 void LmStudioBridge::requestChatCompletionRaw(
@@ -192,11 +174,29 @@ void LmStudioBridge::requestChatCompletionRaw(
 		return;
 	}
 
+	postChatMessage(
+		messages,
+		AreToolsEnabled() ? tools : QJsonArray(),
+		std::move(onSuccess),
+		std::move(onError),
+		options,
+		true);
+}
+
+void LmStudioBridge::postChatMessage(
+		const QJsonArray &messages,
+		const QJsonArray &tools,
+		RawSuccessCallback onSuccess,
+		ErrorCallback onError,
+		const LmStudioRequestOptions &options,
+		bool toolsFallbackAllowed) {
+	// Every chat body passes through here, so the template-safe shape is enforced here.
+	const auto safeMessages = Prompt::NormalizeChatMessages(messages);
 	auto payload = QJsonObject{
 		{ "model", options.model.isEmpty() ? QString("local-model") : options.model },
 		{ "temperature", options.temperature },
 		{ "max_tokens", options.maxTokens },
-		{ "messages", messages },
+		{ "messages", safeMessages },
 	};
 	if (!tools.isEmpty()) {
 		payload.insert(QStringLiteral("tools"), tools);
@@ -209,34 +209,81 @@ void LmStudioBridge::requestChatCompletionRaw(
 			"Authorization",
 			QByteArrayLiteral("Bearer ") + _apiKey.toUtf8());
 	}
-	const auto reply = _manager.post(
-		request,
-		QJsonDocument(payload).toJson(QJsonDocument::Compact));
+	const auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+	if (Logs::DebugEnabled()) {
+		// The key travels in the header, never in the body, so nothing to redact;
+		// past ~2000 chars is not where a validator rejects a request.
+		LOG(("TeleForge chat request body: %1").arg(
+			QString::fromUtf8(body.left(2000))));
+	}
+	const auto reply = _manager.post(request, body);
 
 	QObject::connect(reply, &QNetworkReply::finished, [
+			this,
 			reply,
+			safeMessages,
+			tools,
 			onSuccess = std::move(onSuccess),
-			onError = std::move(onError)] {
-		if (reply->error() != QNetworkReply::NoError) {
-			if (onError) {
-				onError(reply->errorString());
-			}
-			reply->deleteLater();
-			return;
-		}
-		const auto document = QJsonDocument::fromJson(reply->readAll());
-		const auto choices = document.object().value("choices").toArray();
-		if (choices.isEmpty()) {
-			if (onError) {
-				onError("LM Studio returned an empty choices array.");
-			}
-			reply->deleteLater();
-			return;
-		}
-		if (onSuccess) {
-			onSuccess(choices[0].toObject().value("message").toObject());
-		}
+			onError = std::move(onError),
+			options,
+			toolsFallbackAllowed] {
+		const auto raw = reply->readAll();
+		const auto status = reply->attribute(
+			QNetworkRequest::HttpStatusCodeAttribute).toInt();
+		const auto transportError = (reply->error() != QNetworkReply::NoError)
+			? reply->errorString()
+			: QString();
 		reply->deleteLater();
+
+		const auto root = transportError.isEmpty()
+			? QJsonDocument::fromJson(raw).object()
+			: QJsonObject();
+		// A 200 can carry an error object instead of a choice; it wins here.
+		const auto serverError = ServerErrorMessage(root);
+		const auto choices = root.value("choices").toArray();
+		if (serverError.isEmpty() && !choices.isEmpty()) {
+			const auto choice = choices[0].toObject();
+			if (Logs::DebugEnabled()) {
+				LOG(("TeleForge chat response finish_reason='%1'").arg(
+					choice.value("finish_reason").toString()));
+			}
+			if (onSuccess) {
+				onSuccess(choice.value("message").toObject());
+			}
+			return;
+		}
+		auto reason = transportError;
+		if (reason.isEmpty()) {
+			reason = serverError;
+		}
+		if (reason.isEmpty()) {
+			reason = (choices.isEmpty() && root.isEmpty())
+				? QStringLiteral("LM Studio returned an unreadable response.")
+				: QStringLiteral("LM Studio returned an empty choices array.");
+		}
+		// The server's own text is the only clue behind a bare "Channel Error".
+		LOG(("TeleForge chat request failed: %1 | HTTP status: %2 | "
+			"response body: %3").arg(
+			reason,
+			QString::number(status),
+			QString::fromUtf8(raw.left(2000))));
+		if (toolsFallbackAllowed && !tools.isEmpty()) {
+			// Safety net: a model without tool support must not cost the user
+			// the answer, so the same request is retried once without tools.
+			LOG(("TeleForge: chat completion with tools failed (%1), "
+				"retrying once without tools").arg(reason));
+			postChatMessage(
+				safeMessages,
+				QJsonArray(),
+				onSuccess,
+				onError,
+				options,
+				false);
+			return;
+		}
+		if (onError) {
+			onError(reason);
+		}
 	});
 }
 

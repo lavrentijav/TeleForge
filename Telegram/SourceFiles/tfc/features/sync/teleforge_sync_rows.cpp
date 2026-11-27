@@ -6,13 +6,21 @@
 #include "tfc/features/teleforge/teleforge_unified_db.h"
 
 #include "logs.h"
+#include "settings.h"
 
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
+#include <QtCore/QFile>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QTextStream>
 
 #include <cstring>
 #include <optional>
 #include <string>
+#include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace TeleForge::Sync {
@@ -98,6 +106,7 @@ constexpr auto kPayloadCompressionLevel = 6;
 		{ u"flags"_q, m.flags },
 		{ u"editDate"_q, m.editDate },
 		{ u"views"_q, m.views },
+		{ u"reactionsCount"_q, m.reactionsCount },
 		{ u"fwdFlags"_q, m.fwdFlags },
 		{ u"fwdFromId"_q, QString::number(m.fwdFromId) },
 		{ u"fwdName"_q, Str(m.fwdName) },
@@ -146,6 +155,8 @@ constexpr auto kPayloadCompressionLevel = 6;
 	ok = JsonInt(o.value(u"flags"_q), &m.flags) && ok;
 	ok = JsonInt(o.value(u"editDate"_q), &m.editDate) && ok;
 	ok = JsonInt(o.value(u"views"_q), &m.views) && ok;
+	// Rows written before reaction counts existed carry no key; missing stays 0.
+	m.reactionsCount = o.value(u"reactionsCount"_q).toInt();
 	ok = JsonInt(o.value(u"fwdFlags"_q), &m.fwdFlags) && ok;
 	ok = JsonId(o.value(u"fwdFromId"_q), &m.fwdFromId) && ok;
 	m.fwdName = StdStr(o.value(u"fwdName"_q));
@@ -218,10 +229,111 @@ std::vector<SyncMessageRow> CollectMessageRows(const QByteArray &key) {
 	return rows;
 }
 
-int ApplyMessageRows(
+namespace {
+
+[[nodiscard]] QString UploadedStatePath(const QString &backend) {
+	const auto base = cWorkingDir().isEmpty()
+		? QStringLiteral(".")
+		: cWorkingDir();
+	return QDir::cleanPath(base + QStringLiteral("/tdata")) + u'/'
+		+ QStringLiteral("teleforge_sync_uploaded_") + backend;
+}
+
+// Same identity as the remote merge key: contentHash plus the row flags.
+[[nodiscard]] QString UploadKey(const SyncMessageRow &row) {
+	return row.contentHash
+		+ (row.deleted ? u'D' : u'c')
+		+ (row.edited ? u'E' : u'e');
+}
+
+[[nodiscard]] std::unordered_set<std::string> LoadUploaded(const QString &backend) {
+	auto result = std::unordered_set<std::string>();
+	auto file = QFile(UploadedStatePath(backend));
+	if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+		return result;
+	}
+	auto stream = QTextStream(&file);
+	while (!stream.atEnd()) {
+		const auto line = stream.readLine().trimmed();
+		if (!line.isEmpty()) {
+			result.insert(line.toStdString());
+		}
+	}
+	return result;
+}
+
+} // namespace
+
+std::vector<SyncMessageRow> CollectPendingMessageRows(
+		const QByteArray &key,
+		const QString &backend) {
+	auto all = CollectMessageRows(key);
+	const auto uploaded = LoadUploaded(backend);
+	auto pending = std::vector<SyncMessageRow>();
+	pending.reserve(all.size());
+	auto positions = std::unordered_map<std::string, std::size_t>();
+	for (auto &row : all) {
+		const auto [it, inserted] = positions.emplace(
+			row.contentHash.toStdString(),
+			pending.size());
+		if (inserted) {
+			pending.push_back(std::move(row));
+		} else {
+			auto &existing = pending[it->second];
+			existing.deleted = existing.deleted || row.deleted;
+			existing.edited = existing.edited || row.edited;
+		}
+	}
+	const auto end = std::remove_if(pending.begin(), pending.end(), [&](const auto &row) {
+		return uploaded.count(UploadKey(row).toStdString()) != 0;
+	});
+	pending.erase(end, pending.end());
+	return pending;
+}
+
+QString UploadScope(
+		const QByteArray &key,
+		const QString &connection,
+		const QByteArray &tenant) {
+	auto hash = QCryptographicHash(QCryptographicHash::Sha256);
+	hash.addData(connection.toUtf8());
+	hash.addData(QByteArray(1, '\0'));
+	hash.addData(tenant);
+	hash.addData(QByteArray(1, '\0'));
+	hash.addData(key);
+	return QString::fromLatin1(hash.result().toHex());
+}
+
+void ForgetUploadedRows() {
+	const auto dir = QFileInfo(UploadedStatePath(QString())).absolutePath();
+	for (const auto &name : QDir(dir).entryList(
+			{ QStringLiteral("teleforge_sync_uploaded_*") },
+			QDir::Files)) {
+		QFile::remove(dir + u'/' + name);
+	}
+}
+
+void MarkMessageRowsUploaded(
+		const std::vector<SyncMessageRow> &rows,
+		const QString &backend) {
+	if (rows.empty()) {
+		return;
+	}
+	auto file = QFile(UploadedStatePath(backend));
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+		LOG(("TeleForge Sync: cannot record uploaded rows for %1").arg(backend));
+		return;
+	}
+	auto stream = QTextStream(&file);
+	for (const auto &row : rows) {
+		stream << UploadKey(row) << '\n';
+	}
+}
+
+bool ApplyMessageRows(
 		const std::vector<SyncMessageRow> &rows,
 		const QByteArray &key) {
-	auto inserted = 0;
+	auto applied = true;
 	try {
 		auto seenDeleted = std::unordered_set<std::string>();
 		auto seenEdited = std::unordered_set<std::string>();
@@ -233,18 +345,22 @@ int ApplyMessageRows(
 		}
 		for (const auto &row : rows) {
 			if (row.payload.isEmpty()) {
+				applied = false;
 				continue;
 			}
 			const auto decrypted = DecryptBundle(row.payload, key);
 			if (!decrypted) {
+				applied = false;
 				continue;
 			}
 			const auto plain = UnpackPayload(*decrypted);
 			if (plain.isEmpty()) {
+				applied = false;
 				continue;
 			}
 			const auto parsed = DeserializeMessage(plain);
 			if (!parsed || parsed->contentHash.empty()) {
+				applied = false;
 				continue;
 			}
 			const auto &m = *parsed;
@@ -253,19 +369,19 @@ int ApplyMessageRows(
 				static_cast<TfMessageBase&>(stored) = m;
 				Storage::Db().insert(stored);
 				seenDeleted.insert(m.contentHash);
-				++inserted;
-			} else if (row.edited && seenEdited.find(m.contentHash) == seenEdited.end()) {
+			}
+			if (row.edited && seenEdited.find(m.contentHash) == seenEdited.end()) {
 				auto stored = EditedMessage();
 				static_cast<TfMessageBase&>(stored) = m;
 				Storage::Db().insert(stored);
 				seenEdited.insert(m.contentHash);
-				++inserted;
 			}
 		}
 	} catch (const std::exception &e) {
 		LOG(("TeleForge Sync: ApplyMessageRows failed: %1").arg(e.what()));
+		return false;
 	}
-	return inserted;
+	return applied;
 }
 
 } // namespace TeleForge::Sync

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "main/main_session.h"
+#include "tfc/features/archive/archive_module.h"
+
+#include <optional>
 
 #include <QByteArray>
 #include <QString>
@@ -20,22 +23,42 @@ namespace TeleForge::Sync {
 // Opaque, stable tenant id for the account (SHA-256 hex of account identity).
 [[nodiscard]] QString PgTenantId(not_null<Main::Session*> session);
 
+// Archive module configuration for this account and the saved PostgreSQL
+// destination; empty when the key is not 32 bytes or PostgreSQL is not compiled in.
+[[nodiscard]] std::optional<Archive::Config> PgArchiveConfig(
+	not_null<Main::Session*> session,
+	const QByteArray &archiveKey);
+
+// Connection string currently saved in the settings (empty when unset).
+[[nodiscard]] QString PgConnStringFromSettings();
+
 void RunPgUpload(
 	not_null<Main::Session*> session,
 	const QByteArray &syncKey,
+	const QByteArray &archiveKey,
 	Fn<void(bool ok, QString error)> done,
 	Fn<void(int done, int total)> onProgress = nullptr);
+void RunPgArchiveRecovery(
+	not_null<Main::Session*> session,
+	const QByteArray &archiveKey,
+	Fn<void(bool ok, QString message)> done);
+
+void RunPgArchiveUpload(
+	not_null<Main::Session*> session,
+	const QByteArray &archiveKey,
+	Fn<void(bool more)> done);
 void RunPgDownload(
 	not_null<Main::Session*> session,
 	const QByteArray &syncKey,
+	qint64 afterSeq,
 	Fn<void(bool ok, QString error)> done);
 
-// Cheap freshness probe: reads only the stored fingerprint and revision, not
-// the snapshot itself, so the client can decide whether a download is even
-// worth doing. `sha256` is empty when the tenant has never uploaded.
+// Cheap freshness probe: reads the stored fingerprint and the server update
+// counter, not the snapshot itself. `lastSeq` is the value peers compare;
+// `sha256` is empty when the tenant has never uploaded.
 void PgFetchRemoteStamp(
 	not_null<Main::Session*> session,
-	Fn<void(bool ok, QString sha256, qint64 revision, QString error)> done);
+	Fn<void(bool ok, QString sha256, qint64 revision, qint64 lastSeq, QString error)> done);
 
 // Connectivity check for the settings UI. Runs off the main thread.
 void PgTestConnection(

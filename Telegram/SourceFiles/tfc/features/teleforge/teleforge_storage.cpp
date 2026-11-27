@@ -17,19 +17,10 @@
 namespace TeleForge::Storage {
 namespace {
 
-constexpr auto kSchemaVersion = 16;
+constexpr auto kSchemaVersion = 18;
 
 std::unique_ptr<UnifiedStorage> gTeleForgeDb;
 
-void ResetTeleForgeDbConnection() {
-	gTeleForgeDb.reset();
-}
-
-void RemoveTeleForgeDatabaseFiles(const QString &path) {
-	QFile::remove(path);
-	QFile::remove(path + QStringLiteral("-wal"));
-	QFile::remove(path + QStringLiteral("-shm"));
-}
 
 [[nodiscard]] QString LegacyTeleForgeDatabasePathQt() {
 	const auto wd = cWorkingDir();
@@ -291,6 +282,15 @@ void MigrateToV16() {
 	// V16 adds GhostReadMessage and idx_ghost_read_peer (via sync_schema).
 }
 
+void MigrateToV17() {
+	// V17 adds account indexes on the peer archive name, bio and userpic tables.
+	// sync_schema creates them, this step only records the migration.
+}
+
+void MigrateToV18() {
+	// V18 adds toolsEnabled on PersonalityCore (via sync_schema).
+}
+
 void RunMigrations() {
 	EnsureSchemaVersionRow();
 	const auto version = DbImpl().get<SchemaVersionRecord>(1).version;
@@ -333,6 +333,10 @@ void RunMigrations() {
 				MigrateToV15();
 			} else if (next == 16) {
 				MigrateToV16();
+			} else if (next == 17) {
+				MigrateToV17();
+			} else if (next == 18) {
+				MigrateToV18();
 			}
 			DbImpl().replace(SchemaVersionRecord{
 				.singletonId = 1,
@@ -376,27 +380,9 @@ void initialize() {
 			.arg(pathQt)
 			.arg(DbImpl().get<SchemaVersionRecord>(1).version));
 	} catch (const std::exception &ex) {
-		const auto what = QString::fromUtf8(ex.what());
-		const auto recoverable = what.contains(
-			QStringLiteral("no such table"),
-			Qt::CaseInsensitive);
-		if (recoverable) {
-			LOG(("TeleForge: recoverable error (%1): deleting DB+journal and retrying — "
-				"often partial file, mismatched WAL, or legacy schema from before index/table ordering fix")
-				.arg(what));
-			LOG(("TeleForge: removing files for path: %1").arg(pathQt));
-			ResetTeleForgeDbConnection();
-			RemoveTeleForgeDatabaseFiles(pathQt);
-			try {
-				tryInit();
-				LOG(("TeleForge: storage initialized OK after recreate | SchemaVersion=%1")
-					.arg(DbImpl().get<SchemaVersionRecord>(1).version));
-			} catch (const std::exception &ex2) {
-				LOG(("TeleForge storage initialization failed after recreate: %1").arg(ex2.what()));
-			}
-		} else {
-			LOG(("TeleForge storage initialization failed (non-recoverable path): %1").arg(what));
-		}
+		LOG(("TeleForge storage initialization failed; database and WAL were preserved: %1")
+			.arg(QString::fromUtf8(ex.what())));
+		throw;
 	}
 }
 
@@ -432,11 +418,13 @@ std::optional<PerChatSettingsRecord> loadPerChatSettings(long long peerId) {
 	}
 }
 
-void upsertPerChatSettings(const PerChatSettingsRecord &record) {
+bool upsertPerChatSettings(const PerChatSettingsRecord &record) {
 	try {
 		DbImpl().replace(record);
+		return true;
 	} catch (const std::exception &ex) {
 		LOG(("TeleForge upsertPerChatSettings failed: %1").arg(ex.what()));
+		return false;
 	}
 }
 
@@ -477,6 +465,19 @@ void ensureGlobalTeleForgeDefaultsRow() {
 		DbImpl().replace(row);
 	} catch (const std::exception &ex) {
 		LOG(("TeleForge ensureGlobalTeleForgeDefaultsRow failed: %1").arg(ex.what()));
+	}
+}
+
+std::vector<PerChatSettingsRecord> listChatsWithAiEnabled() {
+	try {
+		return DbImpl().get_all<PerChatSettingsRecord>(
+			where(c(&PerChatSettingsRecord::aiAnswer) == true
+				&& c(&PerChatSettingsRecord::peerId)
+					!= kTeleForgeGlobalDefaultsPeerId),
+			order_by(&PerChatSettingsRecord::updatedAt).desc());
+	} catch (const std::exception &ex) {
+		LOG(("TeleForge listChatsWithAiEnabled failed: %1").arg(ex.what()));
+		return {};
 	}
 }
 
@@ -533,6 +534,24 @@ std::optional<MemoryEmbeddingRecord> loadMemoryEmbedding(int memoryId) {
 		LOG(("TeleForge loadMemoryEmbedding failed: %1").arg(ex.what()));
 		return std::nullopt;
 	}
+}
+
+MemoryState loadMemoryState() {
+	auto result = MemoryState();
+	try {
+		result.items = DbImpl().get_all<MemoryItemRecord>(
+			order_by(&MemoryItemRecord::updatedAt).desc());
+	} catch (const std::exception &ex) {
+		LOG(("TeleForge loadMemoryState items failed: %1").arg(ex.what()));
+		return result;
+	}
+	try {
+		result.embeddings = DbImpl().get_all<MemoryEmbeddingRecord>();
+	} catch (const std::exception &ex) {
+		LOG(("TeleForge loadMemoryState embeddings failed: %1").arg(ex.what()));
+		return result;
+	}
+	return result;
 }
 
 void enqueueMemorySyncEvent(const MemorySyncEventRecord &record) {

@@ -33,22 +33,68 @@ QString NormalizeOpenAiBaseUrl(QString urlOrBase) {
 	if (u.isEmpty()) {
 		return {};
 	}
-	static const auto kEmb = QStringLiteral("/v1/embeddings");
-	static const auto kChat = QStringLiteral("/v1/chat/completions");
-	static const auto kModels = QStringLiteral("/v1/models");
-	if (u.endsWith(kEmb, Qt::CaseInsensitive)) {
-		u.chop(kEmb.size());
-		return TrimTrailingSlash(u);
+	static const auto kEndpointTails = QStringList{
+		u"/v1/embeddings"_q,
+		u"/v1/chat/completions"_q,
+		u"/v1/models"_q,
+	};
+	for (const auto &tail : kEndpointTails) {
+		if (u.endsWith(tail, Qt::CaseInsensitive)) {
+			u.chop(tail.size());
+			break;
+		}
 	}
-	if (u.endsWith(kChat, Qt::CaseInsensitive)) {
-		u.chop(kChat.size());
-		return TrimTrailingSlash(u);
-	}
-	if (u.endsWith(kModels, Qt::CaseInsensitive)) {
-		u.chop(kModels.size());
-		return TrimTrailingSlash(u);
+	static const auto kV1 = u"/v1"_q;
+	u = TrimTrailingSlash(std::move(u));
+	// An older build stored the version twice, so every trailing /v1 goes.
+	while (u.endsWith(kV1, Qt::CaseInsensitive)) {
+		u.chop(kV1.size());
+		u = TrimTrailingSlash(std::move(u));
 	}
 	return u;
+}
+
+QString OpenAiEndpointUrl(const QString &urlOrBase, const QString &api) {
+	// The model id may arrive as a query parameter and must not reach the path.
+	auto parsed = QUrl(urlOrBase.trimmed());
+	parsed.setQuery(QString());
+	parsed.setFragment(QString());
+	const auto url = parsed.toString();
+	if (!api.isEmpty()
+		&& parsed.path().endsWith(u"/"_q + api, Qt::CaseInsensitive)) {
+		// The path already names the api, so this is a whole endpoint.
+		return CanonicalOpenAiEndpointUrl(url);
+	}
+	const auto base = NormalizeOpenAiBaseUrl(url);
+	if (base.isEmpty()) {
+		return {};
+	}
+	if (api.isEmpty()) {
+		return base;
+	}
+	return base + QStringLiteral("/v1/") + api;
+}
+
+QString CanonicalOpenAiEndpointUrl(const QString &urlOrBase) {
+	auto parsed = QUrl(urlOrBase.trimmed());
+	if (parsed.isEmpty()) {
+		return {};
+	}
+	auto path = parsed.path();
+	while (path.contains(u"/v1/v1"_q, Qt::CaseInsensitive)) {
+		path.replace(u"/v1/v1"_q, u"/v1"_q, Qt::CaseInsensitive);
+	}
+	while (path.size() > 1 && path.endsWith(QLatin1Char('/'))) {
+		path.chop(1);
+	}
+	// A path that stops at the version (or has none) names no endpoint yet.
+	if (path.isEmpty() || path == u"/"_q) {
+		path = u"/v1/embeddings"_q;
+	} else if (path.endsWith(u"/v1"_q, Qt::CaseInsensitive)) {
+		path += u"/embeddings"_q;
+	}
+	parsed.setPath(path);
+	return parsed.toString();
 }
 
 QString OpenAiOriginBaseForModelsList(const QString &urlOrBase) {
@@ -68,11 +114,7 @@ QString OpenAiOriginBaseForModelsList(const QString &urlOrBase) {
 }
 
 QString EmbeddingsUrlFromChatBase(const QString &urlOrBase) {
-	const auto n = NormalizeOpenAiBaseUrl(urlOrBase);
-	if (n.isEmpty()) {
-		return {};
-	}
-	return n + QStringLiteral("/v1/embeddings");
+	return OpenAiEndpointUrl(urlOrBase, u"embeddings"_q);
 }
 
 ParsedOpenAiEndpoint ParseOpenAiEndpointUrl(
@@ -115,12 +157,12 @@ void FetchOpenAiModelIdsAsync(
 		const QString &baseUrl,
 		Fn<void(QStringList ids, QString error)> onMainThread,
 		const QString &authorizationBearer) {
-	const auto normalized = NormalizeOpenAiBaseUrl(baseUrl);
+	const auto modelsUrl = OpenAiEndpointUrl(baseUrl, u"models"_q);
 	const auto bearer = authorizationBearer.trimmed();
 	if (!onMainThread) {
 		return;
 	}
-	if (normalized.isEmpty()) {
+	if (modelsUrl.isEmpty()) {
 		const auto app = QCoreApplication::instance();
 		if (app) {
 			InvokeQueued(app, [onMainThread = std::move(onMainThread)]() mutable {
@@ -129,10 +171,10 @@ void FetchOpenAiModelIdsAsync(
 		}
 		return;
 	}
-	std::thread([normalized, bearer, cb = std::move(onMainThread)]() mutable {
+	std::thread([modelsUrl, bearer, cb = std::move(onMainThread)]() mutable {
 		QStringList ids;
 		QString err;
-		const auto url = QUrl(normalized + QStringLiteral("/v1/models"));
+		const auto url = QUrl(modelsUrl);
 		if (!url.isValid() || url.scheme().isEmpty()) {
 			err = QStringLiteral("Некорректный URL");
 		} else {

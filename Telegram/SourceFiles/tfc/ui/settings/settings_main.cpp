@@ -9,6 +9,7 @@
 #include "settings/sections/settings_main.h"
 #include "lang_auto.h"
 #include "tfc/tf_settings.h"
+#include "tfc/ui/boxes/archive_search_box.h"
 #include "tfc/ui/tf_logo.h"
 #include "tfc/ui/settings/settings_appearance.h"
 #include "tfc/ui/settings/settings_tf.h"
@@ -28,6 +29,7 @@
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+#include "ui/layers/generic_box.h"
 #include "ui/painter.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
@@ -88,6 +90,7 @@ void BuildVersionInfo(SectionBuilder &builder) {
 }
 
 void BuildCategories(SectionBuilder &builder) {
+	const auto controller = builder.controller();
 	builder.addSkip();
 	builder.addSkip();
 	builder.addSkip();
@@ -101,6 +104,14 @@ void BuildCategories(SectionBuilder &builder) {
 		.title = tr::tf_GhostModeToggle(),
 		.targetSection = TfGhost::Id(),
 		.icon = { &st::menuIconGroupReactions },
+	});
+	builder.addButton({
+		.id = u"archive-search"_q,
+		.title = tr::tf_CategoryArchiveSearch(),
+		.icon = { &st::menuIconSearch },
+		.onClick = [=] {
+			ShowArchiveSearch(controller);
+		},
 	});
 	builder.addSectionButton({
 		.title = tr::tf_CategorySpy(),

@@ -20,6 +20,13 @@ namespace TeleForge::Sync {
 	const QByteArray &optionalExportKey = {},
 	const QByteArray &accountBinding = {});
 
+// v3 key: PBKDF2-HMAC-SHA256 over the archive passphrase, salted with the
+// per-account random salt (see teleforge_sync_salt.h). Any device that knows the
+// passphrase and the salt derives the same key; the device secret plays no part.
+[[nodiscard]] QByteArray DeriveAccountKey(
+	const QByteArray &passphrase,
+	const QByteArray &accountSalt);
+
 // 32 random bytes stored once per install (DPAPI-wrapped on Windows).
 [[nodiscard]] QByteArray DeviceSecret();
 

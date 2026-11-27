@@ -242,7 +242,6 @@ constexpr auto kUploadBatch = 100;
 	if (rows.empty()) {
 		return true;
 	}
-	mysql_query(conn, "START TRANSACTION");
 	const auto tenantQ = MySqlQuote(conn, tenant);
 	const auto now = QByteArray::number(
 		(long long)QDateTime::currentSecsSinceEpoch());
@@ -251,6 +250,9 @@ constexpr auto kUploadBatch = 100;
 		mysql_query(conn, "ROLLBACK");
 		return false;
 	};
+	if (!Exec(conn, "START TRANSACTION")) {
+		return fail();
+	}
 	auto seen = std::unordered_set<std::string>();
 	for (auto start = std::size_t(0); start < rows.size(); start += kUploadBatch) {
 		const auto stop = std::min(start + std::size_t(kUploadBatch), rows.size());
@@ -272,9 +274,11 @@ constexpr auto kUploadBatch = 100;
 				+ "," + QByteArray::number(row.editDate) + "," + payload + ","
 				+ now + ")");
 			const auto addEvt = [&](const char *type) {
+				// No payload: it duplicates the message row byte for byte and is
+				// never read back (see the PostgreSQL backend for the same note).
 				evtValues.push_back("(" + tenantQ + "," + ch + ","
 					+ MySqlQuote(conn, QByteArray(type)) + "," + chat + ","
-					+ acc + "," + mid + "," + payload + "," + now + ")");
+					+ acc + "," + mid + "," + now + ")");
 			};
 			addEvt("created");
 			if (row.deleted) {
@@ -301,7 +305,7 @@ constexpr auto kUploadBatch = 100;
 		if (!evtValues.isEmpty()) {
 			const auto sql = QByteArray(
 				"INSERT IGNORE INTO teleforge_events (tenant_id,content_hash,"
-				"event_type,chat_id_h,account_id_h,message_id_h,payload,"
+				"event_type,chat_id_h,account_id_h,message_id_h,"
 				"created_at) VALUES ") + evtValues.join(',');
 			if (!Exec(conn, sql)) {
 				return fail();
@@ -311,8 +315,7 @@ constexpr auto kUploadBatch = 100;
 			onRow(int(stop));
 		}
 	}
-	mysql_query(conn, "COMMIT");
-	return true;
+	return Exec(conn, "COMMIT") || fail();
 }
 
 // Blocking; runs on a worker thread. Encrypted / id-blinded / projected mirror.
@@ -415,10 +418,14 @@ void RunMySqlUpload(
 		Fn<void(bool ok, QString error)> done,
 		Fn<void(int done, int total)> onProgress) {
 	// Build encrypted, id-blinded rows on the main thread (touches SQLite).
-	const auto rows = CollectMessageRows(syncKey);
-	const auto embeddings = CollectEmbeddingRows();
 	const auto connString = ConnStringFromSettings();
 	const auto tenant = MySqlTenantId(session).toUtf8();
+	const auto scope = u"mysql-"_q + UploadScope(
+		syncKey,
+		connString,
+		tenant);
+	const auto rows = CollectPendingMessageRows(syncKey, scope);
+	const auto embeddings = CollectEmbeddingRows();
 	const auto sessionPtr = session.get();
 	const auto total = int(rows.size());
 	crl::async([=] {
@@ -439,6 +446,9 @@ void RunMySqlUpload(
 				UploadEmbeddings(conn, tenant, embeddings, syncKey);
 			}
 			mysql_close(conn);
+		}
+		if (ok) {
+			MarkMessageRowsUploaded(rows, scope);
 		}
 		crl::on_main(sessionPtr, [=] {
 			if (!ok) {
@@ -478,9 +488,10 @@ void RunMySqlDownload(
 				return;
 			}
 			// Merge into the local DB (main thread). Remote is only a replica.
-			ApplyMessageRows(rows, key);
+			const auto applied = ApplyMessageRows(rows, key);
 			if (done) {
-				done(true, QString());
+				done(applied, applied ? QString()
+				: u"Не удалось применить часть записей. Проверьте ключ архива и локальную базу."_q);
 			}
 		});
 	});

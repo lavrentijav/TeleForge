@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "tfc/data/messages_storage.h"
 
+#include "tfc/features/archive/archive_search_service.h"
 #include "tfc/tf_settings.h"
 #include "tfc/data/tf_database.h"
 #include "tfc/utils/tf_mapper.h"
@@ -74,6 +75,10 @@ void map(not_null<HistoryItem*> item, TfMessageBase &message) {
 	}
 
 	message.views = item->viewsCount();
+	message.reactionsCount = 0;
+	for (const auto &reaction : item->reactions()) {
+		message.reactionsCount += reaction.count;
+	}
 	message.fwdFlags = 0;
 	message.fwdFromId = 0;
 	// message.fwdName
@@ -106,14 +111,16 @@ void map(not_null<HistoryItem*> item, TfMessageBase &message) {
 }
 
 void addEditedMessage(not_null<HistoryItem *> item) {
-	EditedMessage message;
+	EditedMessage message{};
 	map(item, message);
 
 	if (message.text.empty()) {
 		return;
 	}
 
-	TfDatabase::addEditedMessage(message);
+	if (TfDatabase::addEditedMessage(message)) {
+		TeleForge::Archive::SearchService::indexEdited(message);
+	}
 }
 
 std::vector<TfMessageBase> getEditedMessages(not_null<HistoryItem*> item, TfId minId, TfId maxId, int totalLimit) {
@@ -152,7 +159,7 @@ void snapshotEditsBeforeDelete(not_null<HistoryItem*> item) {
 }
 
 void addDeletedMessage(not_null<HistoryItem*> item) {
-	DeletedMessage message;
+	DeletedMessage message{};
 	map(item, message);
 
 	if (message.text.empty()) {
@@ -166,7 +173,9 @@ void addDeletedMessage(not_null<HistoryItem*> item) {
 		message.editDate = fallback.editDate;
 	}
 
-	TfDatabase::addDeletedMessage(message);
+	if (TfDatabase::addDeletedMessage(message)) {
+		TeleForge::Archive::SearchService::indexDeleted(message);
+	}
 }
 
 std::vector<TfMessageBase>

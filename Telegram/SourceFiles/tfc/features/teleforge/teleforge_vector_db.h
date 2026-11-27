@@ -65,6 +65,13 @@ public:
 
 void SetKnownRemoteHash(const QString &hash);
 [[nodiscard]] QString KnownRemoteHash();
+
+/// Last server update counter applied on this device. Peers compare numbers
+/// instead of hashing the whole dataset, and only rows with a greater counter
+/// are downloaded.
+void SetKnownRemoteSeq(qint64 seq);
+[[nodiscard]] qint64 KnownRemoteSeq();
+
 [[nodiscard]] bool IsStale();
 
 } // namespace TeleForge::VectorDb

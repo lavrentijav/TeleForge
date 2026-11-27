@@ -45,7 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "tfc/tf_settings.h"
-#include "tfc/ui/ghost_online_warn.h"
+
 #include "tfc/utils/telegram_helpers.h"
 
 
@@ -1503,12 +1503,6 @@ std::optional<Reaction> Reactions::parse(const MTPAvailableEffect &entry) {
 }
 
 void Reactions::send(not_null<HistoryItem*> item, bool addToRecent) {
-	const auto session = &_owner->session();
-	if (const auto controller = session->tryResolveWindow()) {
-		Ayu::GhostOnlineWarn::warnController(
-			controller,
-			Ayu::GhostOnlineWarn::Action::Reaction);
-	}
 	const auto id = item->fullId();
 	auto &api = _owner->session().api();
 	auto i = _sentRequests.find(id);

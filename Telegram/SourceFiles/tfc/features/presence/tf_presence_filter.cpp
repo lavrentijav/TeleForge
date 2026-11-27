@@ -19,19 +19,19 @@ bool maySendStatus(
 	return TfSettings::ghost(session).sendOnlinePackets();
 }
 
-void sendStatus(not_null<Main::Session*> session, bool offline) {
+mtpRequestId sendStatus(not_null<Main::Session*> session, bool offline) {
 	if (!maySendStatus(session, offline)) {
 		Ghost::noteWakeSignal(
 			session,
 			u"account.updateStatus"_q,
 			u"suppressed online"_q);
-		return;
+		return 0;
 	}
 	Ghost::noteWakeSignal(
 		session,
 		u"account.updateStatus"_q,
 		offline ? u"offline"_q : u"online"_q);
-	session->api().request(MTPaccount_UpdateStatus(
+	return session->api().request(MTPaccount_UpdateStatus(
 		MTP_bool(offline)
 	)).send();
 }

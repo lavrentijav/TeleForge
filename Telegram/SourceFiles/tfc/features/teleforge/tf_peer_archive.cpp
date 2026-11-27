@@ -28,13 +28,19 @@
 #include "main/main_session.h"
 #include "window/window_session_controller.h"
 
+#include <QBuffer>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QStringList>
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -183,6 +189,7 @@ void touchProfile(
 			.firstMessageId = source.messageId,
 			.firstSource = SourceToString(source.kind).toStdString(),
 		});
+		InvalidateArchivedUsersCache();
 		return;
 	}
 	if (!row->firstSeenAt) {
@@ -195,6 +202,7 @@ void touchProfile(
 		row->firstSource = SourceToString(source.kind).toStdString();
 	}
 	ArchiveDb().replace(*row);
+	InvalidateArchivedUsersCache();
 }
 
 void appendUsername(
@@ -219,6 +227,7 @@ void appendUsername(
 		.username = trimmed.toStdString(),
 		.observedAt = now,
 	});
+	InvalidateArchivedUsersCache();
 }
 
 void appendBio(
@@ -243,6 +252,7 @@ void appendBio(
 		.bio = trimmed.toStdString(),
 		.observedAt = now,
 	});
+	InvalidateArchivedUsersCache();
 }
 
 void appendName(
@@ -268,6 +278,7 @@ void appendName(
 		.lastName = l.toStdString(),
 		.observedAt = now,
 	});
+	InvalidateArchivedUsersCache();
 }
 
 void noteChat(
@@ -315,7 +326,8 @@ void noteChat(
 			&& c(&UserpicRecord::photoId) == photoId),
 		order_by(&UserpicRecord::observedAt).desc(),
 		limit(1));
-	return !rows.empty();
+	return !rows.empty()
+		&& QFile::exists(QString::fromStdString(rows.front().localPath));
 }
 
 void insertUserpicRecord(
@@ -331,6 +343,50 @@ void insertUserpicRecord(
 		.observedAt = now,
 		.photoId = photoId,
 	});
+	InvalidateArchivedUsersCache();
+}
+
+[[nodiscard]] QString AvatarMediaPath() {
+	return QFileInfo(TeleForge::Storage::databasePath()).absolutePath()
+		+ u"/avatar_media.sqlite"_q;
+}
+
+bool StoreAvatarMedia(
+		const QString &database,
+		long long accountId,
+		long long peerId,
+		long long photoId,
+		const QByteArray &jpeg) {
+	sqlite3 *raw = nullptr;
+	const auto opened = sqlite3_open_v2(database.toUtf8().constData(), &raw,
+		SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+	const auto db = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(raw, &sqlite3_close);
+	if (opened != SQLITE_OK || jpeg.isEmpty()) return false;
+	sqlite3_busy_timeout(raw, 2000);
+	if (sqlite3_exec(raw,
+			"CREATE TABLE IF NOT EXISTS avatar_blobs(hash BLOB PRIMARY KEY NOT NULL, jpeg BLOB NOT NULL) WITHOUT ROWID;"
+			"CREATE TABLE IF NOT EXISTS avatar_photos(account_id INTEGER NOT NULL, peer_id INTEGER NOT NULL,"
+			"photo_id INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(account_id, peer_id, photo_id)) WITHOUT ROWID;"
+			"BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+		return false;
+	}
+	const auto hash = QCryptographicHash::hash(jpeg, QCryptographicHash::Sha256);
+	const auto exec = [&](const char *sql, const auto &bind) {
+		sqlite3_stmt *rawStmt = nullptr;
+		const auto prepared = sqlite3_prepare_v2(raw, sql, -1, &rawStmt, nullptr);
+		const auto stmt = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>(rawStmt, &sqlite3_finalize);
+		return prepared == SQLITE_OK && bind(rawStmt) && sqlite3_step(rawStmt) == SQLITE_DONE;
+	};
+	const auto ok = exec("INSERT INTO avatar_blobs VALUES(?,?) ON CONFLICT(hash) DO NOTHING", [&](auto stmt) {
+		return sqlite3_bind_blob(stmt, 1, hash.constData(), hash.size(), SQLITE_STATIC) == SQLITE_OK
+			&& sqlite3_bind_blob(stmt, 2, jpeg.constData(), jpeg.size(), SQLITE_STATIC) == SQLITE_OK;
+	}) && exec("INSERT INTO avatar_photos VALUES(?,?,?,?) ON CONFLICT(account_id,peer_id,photo_id) DO NOTHING", [&](auto stmt) {
+		return sqlite3_bind_int64(stmt, 1, accountId) == SQLITE_OK
+			&& sqlite3_bind_int64(stmt, 2, peerId) == SQLITE_OK
+			&& sqlite3_bind_int64(stmt, 3, photoId) == SQLITE_OK
+			&& sqlite3_bind_blob(stmt, 4, hash.constData(), hash.size(), SQLITE_STATIC) == SQLITE_OK;
+	});
+	return ok && sqlite3_exec(raw, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
 }
 
 void saveUserpicToDisk(
@@ -343,10 +399,12 @@ void saveUserpicToDisk(
 	}
 	user->loadUserpic();
 	const auto photoId = static_cast<long long>(user->userpicPhotoId());
-	if (HasStoredUserpic(accountId, peerId, photoId)) {
+	if (!photoId || HasStoredUserpic(accountId, peerId, photoId)) {
 		return;
 	}
 	const auto path = UserpicArchiveDir()
+		+ QString::number(accountId)
+		+ u'_'
 		+ QString::number(peerId)
 		+ u'_'
 		+ QString::number(now)
@@ -354,15 +412,33 @@ void saveUserpicToDisk(
 		+ QString::number(photoId)
 		+ u".jpg"_q;
 
+	const auto view = std::make_shared<Ui::PeerUserpicView>(user->createUserpicView());
 	const auto persist = [=] {
-		auto view = user->createUserpicView();
-		auto image = PeerData::GenerateUserpicImage(user, view, 512);
-		if (image.isNull()) {
+		if (static_cast<long long>(user->userpicPhotoId()) != photoId) {
+			return true;
+		}
+		const auto image = user->userpicCloudImage(*view);
+		if (!image) {
 			return false;
 		}
-		SaveImageAsync(std::move(image), path, [=](bool ok) {
-			if (ok && !HasStoredUserpic(accountId, peerId, photoId)) {
-				insertUserpicRecord(accountId, peerId, path, now, photoId);
+		const auto database = AvatarMediaPath();
+		crl::async([=, image = *image] {
+			auto jpeg = QByteArray();
+			auto buffer = QBuffer(&jpeg);
+			const auto encoded = buffer.open(QIODevice::WriteOnly)
+				&& image.save(&buffer, "JPG", 92);
+			if (!encoded) return;
+			const auto stored = StoreAvatarMedia(database, accountId, peerId, photoId, jpeg);
+			// Keep the file while archived-user thumbnails still use paths.
+			auto file = QFile(path);
+			const auto saved = file.open(QIODevice::WriteOnly) && file.write(jpeg) == jpeg.size();
+			if (!stored) LOG(("TeleForge: could not store avatar media in SQLite."));
+			if (saved || stored) {
+				crl::on_main([=] {
+					if (!HasStoredUserpic(accountId, peerId, photoId)) {
+						insertUserpicRecord(accountId, peerId, path, now, photoId);
+					}
+				});
 			}
 		});
 		return true;
@@ -374,9 +450,9 @@ void saveUserpicToDisk(
 
 	const auto session = &user->session();
 	session->downloaderTaskFinished(
-	) | rpl::take(3) | rpl::on_next([=] {
-		persist();
-	}, session->lifetime());
+	) | rpl::take(3) | rpl::filter([=] {
+		return persist();
+	}) | rpl::take(1) | rpl::on_next([] {}, session->lifetime());
 }
 
 void bindSessionWindow(not_null<Main::Session*> session) {
@@ -489,23 +565,35 @@ void FlushObservations(not_null<Main::Session*> session) {
 		it = pending.erase(it);
 	}
 	auto &data = session->data();
-	ArchiveDb().transaction([&] {
-		for (const auto &[key, obs] : batch) {
-			const auto userPeer = data.peerLoaded(PeerId(key.first));
-			const auto user = userPeer ? userPeer->asUser() : nullptr;
-			if (!user) {
-				continue;
-			}
-			if (key.second) {
-				if (const auto chatPeer = data.peerLoaded(PeerId(key.second))) {
-					noteMessageAuthor(user, chatPeer, obs.messageId);
+	auto started = false;
+	try {
+		ArchiveDb().transaction([&] {
+			started = true;
+			for (const auto &[key, obs] : batch) {
+				const auto userPeer = data.peerLoaded(PeerId(key.first));
+				const auto user = userPeer ? userPeer->asUser() : nullptr;
+				if (!user) {
 					continue;
 				}
+				if (key.second) {
+					if (const auto chatPeer = data.peerLoaded(PeerId(key.second))) {
+						noteMessageAuthor(user, chatPeer, obs.messageId);
+						continue;
+					}
+				}
+				noteUserObserved(user, { .kind = obs.kind });
 			}
-			noteUserObserved(user, { .kind = obs.kind });
+			return true;
+		});
+	} catch (const std::system_error &e) {
+		LOG(("TeleForge: peer observation flush failed (%1): %2"
+			).arg(e.code().value()).arg(QString::fromUtf8(e.what())));
+		if (!started) {
+			for (const auto &[key, obs] : batch) {
+				pending.try_emplace(key, obs);
+			}
 		}
-		return true;
-	});
+	}
 	if (!pending.empty()) {
 		ScheduleObservationFlush(session);
 	}
@@ -539,9 +627,33 @@ void AdoptLegacyRows(long long accountId) {
 	ArchiveDb().update_all(
 		set(c(&ChatMembershipRecord::accountId) = accountId),
 		where(c(&ChatMembershipRecord::accountId) == 0));
+	InvalidateArchivedUsersCache();
 }
 
 } // namespace
+
+QImage loadAvatarMedia(not_null<UserData*> user, long long photoId) {
+	if (!photoId) return {};
+	sqlite3 *raw = nullptr;
+	const auto opened = sqlite3_open_v2(AvatarMediaPath().toUtf8().constData(), &raw,
+		SQLITE_OPEN_READONLY, nullptr);
+	const auto db = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>(raw, &sqlite3_close);
+	if (opened != SQLITE_OK) return {};
+	sqlite3_stmt *rawStmt = nullptr;
+	const auto prepared = sqlite3_prepare_v2(raw,
+		"SELECT jpeg FROM avatar_photos JOIN avatar_blobs USING(hash)"
+		" WHERE account_id=? AND peer_id=? AND photo_id=?", -1, &rawStmt, nullptr);
+	const auto stmt = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>(rawStmt, &sqlite3_finalize);
+	if (prepared != SQLITE_OK
+		|| sqlite3_bind_int64(rawStmt, 1, AccountId(&user->session())) != SQLITE_OK
+		|| sqlite3_bind_int64(rawStmt, 2, StorageId(user->id)) != SQLITE_OK
+		|| sqlite3_bind_int64(rawStmt, 3, photoId) != SQLITE_OK
+		|| sqlite3_step(rawStmt) != SQLITE_ROW) {
+		return {};
+	}
+	return QImage::fromData(static_cast<const uchar*>(sqlite3_column_blob(rawStmt, 0)),
+		sqlite3_column_bytes(rawStmt, 0), "JPG");
+}
 
 bool archiveEnabled() {
 	return ArchiveEnabledCache();
@@ -950,25 +1062,175 @@ ProfileSnapshot loadProfile(long long peerStorageId) {
 	return row;
 }
 
-std::vector<ArchivedUserRow> searchArchivedUsers(
-		not_null<Main::Session*> session,
-		const QString &query) {
-	const auto needle = query.trimmed().toLower();
-	const auto accountId = AccountId(session);
-	const auto profiles = ArchiveDb().get_all<ProfileRecord>(
-		where(c(&ProfileRecord::accountId) == accountId),
-		order_by(&ProfileRecord::lastSeenAt).desc());
-	auto result = std::vector<ArchivedUserRow>();
-	result.reserve(profiles.size());
+namespace users_cache {
 
+struct ArchiveUsersCache {
+	long long accountId = 0;
+	bool valid = false;
+	std::chrono::steady_clock::time_point builtAt;
+	std::vector<ArchivedUserRow> rows;
+};
+
+ArchiveUsersCache gArchiveUsersCache;
+
+ArchiveUsersCache &UsersCache() {
+	return gArchiveUsersCache;
+}
+
+[[nodiscard]] std::vector<ArchivedUserRow> BuildArchivedUsers(
+		not_null<Main::Session*> session,
+		long long accountId) {
+	const auto profiles = ArchiveDb().get_all<ProfileRecord>(
+		where(c(&ProfileRecord::accountId) == accountId));
+	const auto names = ArchiveDb().get_all<NameRecord>(
+		where(c(&NameRecord::accountId) == accountId));
+	const auto usernames = ArchiveDb().get_all<UsernameRecord>(
+		where(c(&UsernameRecord::accountId) == accountId));
+	const auto bios = ArchiveDb().get_all<BioRecord>(
+		where(c(&BioRecord::accountId) == accountId));
+	const auto userpics = ArchiveDb().get_all<UserpicRecord>(
+		where(c(&UserpicRecord::accountId) == accountId));
+
+	auto latestName = std::unordered_map<long long, const NameRecord*>();
+	auto latestUsername = std::unordered_map<long long, const UsernameRecord*>();
+	auto latestBio = std::unordered_map<long long, const BioRecord*>();
+	auto searchParts = std::unordered_map<long long, QStringList>();
+	auto pics = std::unordered_map<long long, std::vector<const UserpicRecord*>>();
+	for (const auto &row : names) {
+		auto &slot = latestName[row.peerId];
+		if (!slot || slot->observedAt < row.observedAt) {
+			slot = &row;
+		}
+		searchParts[row.peerId].push_back(QString::fromStdString(row.firstName));
+		searchParts[row.peerId].push_back(QString::fromStdString(row.lastName));
+	}
+	for (const auto &row : usernames) {
+		auto &slot = latestUsername[row.peerId];
+		if (!slot || slot->observedAt < row.observedAt) {
+			slot = &row;
+		}
+		searchParts[row.peerId].push_back(QString::fromStdString(row.username));
+	}
+	for (const auto &row : bios) {
+		auto &slot = latestBio[row.peerId];
+		if (!slot || slot->observedAt < row.observedAt) {
+			slot = &row;
+		}
+		searchParts[row.peerId].push_back(QString::fromStdString(row.bio));
+	}
+	for (const auto &row : userpics) {
+		pics[row.peerId].push_back(&row);
+	}
+
+	auto rows = std::vector<ArchivedUserRow>();
+	rows.reserve(profiles.size());
 	for (const auto &profile : profiles) {
-		const auto snapshot = LoadProfileFor(accountId, profile.peerId);
-		if (!needle.isEmpty() && !SearchBlob(snapshot).contains(needle)) {
+		auto row = ArchivedUserRow{ .peerId = profile.peerId };
+		row.lastSeenAt = profile.lastSeenAt;
+		if (const auto i = latestName.find(profile.peerId); i != latestName.end()) {
+			row.displayName = (
+				QString::fromStdString(i->second->firstName)
+				+ ' '
+				+ QString::fromStdString(i->second->lastName)).trimmed();
+		}
+		if (row.displayName.isEmpty()) {
+			row.displayName = QString::number(profile.peerId);
+		}
+		if (const auto i = latestUsername.find(profile.peerId); i != latestUsername.end()) {
+			row.subtitle = u"@"_q + QString::fromStdString(i->second->username);
+		} else if (const auto i = latestBio.find(profile.peerId); i != latestBio.end()) {
+			const auto bio = QString::fromStdString(i->second->bio);
+			row.subtitle = (bio.length() > 64) ? (bio.left(64) + u"…"_q) : bio;
+		}
+
+		auto currentPhotoId = static_cast<long long>(0);
+		if (const auto peer = session->data().peerLoaded(
+				DeserializePeerId(static_cast<quint64>(profile.peerId)))) {
+			if (const auto user = peer->asUser()) {
+				currentPhotoId = static_cast<long long>(user->userpicPhotoId());
+			}
+		}
+		if (const auto i = pics.find(profile.peerId); i != pics.end()) {
+			auto sorted = i->second;
+			std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) {
+				return a->observedAt > b->observedAt;
+			});
+			for (const auto *pic : sorted) {
+				if (currentPhotoId && pic->photoId != currentPhotoId) {
+					++row.deletedUserpics;
+				}
+			}
+			// Only the newest file decides the avatar: probing every historical
+			// path meant five-plus stat calls per peer over the whole archive.
+			if (!sorted.empty()) {
+				const auto path = QString::fromStdString(sorted.front()->localPath);
+				if (QFile::exists(path)) {
+					row.userpicPath = path;
+				} else {
+					++row.deletedUserpics;
+				}
+			}
+		}
+		const auto parts = searchParts.find(profile.peerId);
+		row.searchBlob = (row.displayName + ' '
+			+ (parts != searchParts.end() ? parts->second.join(' ') : QString())
+		).toLower();
+		rows.push_back(std::move(row));
+	}
+	// Ordering belongs to the client snapshot, not to SQL: the archive is read
+	// in one pass and the list is sorted here, so no index on lastSeenAt is
+	// needed.
+	std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+		return a.lastSeenAt > b.lastSeenAt;
+	});
+	return rows;
+}
+
+} // namespace users_cache
+
+const std::vector<ArchivedUserRow> &CachedArchivedUsers(
+		not_null<Main::Session*> session) {
+	auto &cache = users_cache::UsersCache();
+	const auto accountId = AccountId(session);
+	const auto now = std::chrono::steady_clock::now();
+	if (!cache.valid
+		|| cache.accountId != accountId
+		|| (now - cache.builtAt) >= std::chrono::minutes(10)) {
+		cache.accountId = accountId;
+		cache.builtAt = now;
+		cache.valid = true;
+		cache.rows = users_cache::BuildArchivedUsers(session, accountId);
+	}
+	return cache.rows;
+}
+
+// Writes happen in bursts while the archive observes peers, so invalidation only
+// flips a flag: destroying a snapshot of hundreds of thousands of rows on every
+// single INSERT would cost more than rebuilding it once on demand.
+void InvalidateArchivedUsersCache() {
+	users_cache::UsersCache().valid = false;
+}
+
+ArchivedUsersPage searchArchivedUsers(
+		not_null<Main::Session*> session,
+		const QString &query,
+		int limit) {
+	auto page = ArchivedUsersPage();
+	const auto &all = CachedArchivedUsers(session);
+	const auto needle = query.trimmed().toLower();
+	const auto cap = (limit > 0)
+		? std::size_t(limit)
+		: std::numeric_limits<std::size_t>::max();
+	for (const auto &row : all) {
+		if (!needle.isEmpty() && !row.searchBlob.contains(needle)) {
 			continue;
 		}
-		result.push_back(BuildListRow(snapshot, session));
+		++page.total;
+		if (page.rows.size() < cap) {
+			page.rows.push_back(row);
+		}
 	}
-	return result;
+	return page;
 }
 
 namespace {

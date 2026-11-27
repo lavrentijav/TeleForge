@@ -134,7 +134,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_file_click_handler.h"
 #include "data/data_histories.h"
 #include "data/data_changes.h"
+#include "data/data_peer_values.h"
 #include "dialogs/ui/dialogs_video_userpic.h"
+#include "styles/style_dialogs.h"
+#include "tfc/ui/tf_userpic.h"
 #include "styles/style_chat.h"
 #include "styles/style_menu_icons.h"
 
@@ -409,7 +412,14 @@ HistoryInner::HistoryInner(
 	[=] { mouseActionUpdate(QCursor::pos()); setCursor(_cursor); },
 	[=] { return window()->isActiveWindow(); })
 , _scrollDateCheck([this] { scrollDateCheck(); })
-, _scrollDateHideTimer([this] { scrollDateHideByTimer(); }) {
+, _scrollDateHideTimer([this] { scrollDateHideByTimer(); })
+, _userpicOnlineTimer([this] { update(); }) {
+	session().changes().peerUpdates(Data::PeerUpdate::Flag::OnlineStatus
+	) | rpl::on_next([this](const Data::PeerUpdate &update) {
+		if (_userpics.contains(update.peer)) {
+			this->update();
+		}
+	}, lifetime());
 	_history->delegateMixin()->setCurrent(this);
 	if (_migrated) {
 		_migrated->delegateMixin()->setCurrent(this);
@@ -1812,6 +1822,27 @@ void HistoryInner::paintEvent(QPaintEvent *e) {
 					width(),
 					st::msgPhotoSize,
 					context.paused);
+				const auto user = from->asUser();
+				if (user && !user->isSelf() && Data::IsUserOnline(user)) {
+					const auto x = rtl()
+						? width() - st::historyPhotoLeft - st::msgPhotoSize
+						: st::historyPhotoLeft;
+					const auto stroke = st::dialogsOnlineBadgeStroke;
+					const auto badge = TfUserpic::OnlineBadgeRect(
+						st::msgPhotoSize, st::dialogsOnlineBadgeSize, stroke)
+						.translated(x, userpicTop);
+					p.save();
+					p.setRenderHint(QPainter::Antialiasing);
+					p.setPen(QPen(st::windowBg->c, stroke));
+					p.setBrush(st::dialogsOnlineBadgeFg->c);
+					const auto inset = stroke / 2.;
+					p.drawEllipse(QRectF(badge).adjusted(inset, inset, -inset, -inset));
+					p.restore();
+					const auto delay = Data::OnlineChangeTimeout(user, base::unixtime::now());
+					if (!_userpicOnlineTimer.isActive() || delay < _userpicOnlineTimer.remainingTime()) {
+						_userpicOnlineTimer.callOnce(delay);
+					}
+				}
 			} else if (const auto info = item->displayHiddenSenderInfo()) {
 				if (info->customUserpic.empty()) {
 					info->emptyUserpic.paintCircle(

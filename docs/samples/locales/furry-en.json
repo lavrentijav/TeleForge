@@ -1,0 +1,12 @@
+{
+  "fallback": "en",
+  "strings": {
+    "ArchiveSearchTitle": "Pack archives",
+    "ArchiveSearchPlaceholder": "Sniff out a saved message",
+    "ArchiveSearchWorking": "Following the trail…",
+    "ArchiveSearchEmpty": "No tracks found.",
+    "CategoryArchiveSearch": "Pack archives",
+    "LocalAvatarSet": "Set a furry avatar",
+    "LocalAvatarReset": "Restore default avatar"
+  }
+}

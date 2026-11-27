@@ -208,7 +208,7 @@ struct SyncManifest {
 void FetchChannelMessages(
 		not_null<Main::Session*> session,
 		not_null<ChannelData*> channel,
-		Fn<void(QVector<ParsedMessage>)> done) {
+		Fn<void(QVector<ParsedMessage>, QString error)> done) {
 	session->api().request(MTPmessages_GetHistory(
 		channel->input(),
 		MTP_int(0),
@@ -241,11 +241,11 @@ void FetchChannelMessages(
 		}, [&](const auto &) {
 		});
 		if (done) {
-			done(messages);
+			done(messages, {});
 		}
-	}).fail([=](const MTP::Error &) {
+	}).fail([=](const MTP::Error &error) {
 		if (done) {
-			done({});
+			done({}, error.type());
 		}
 	}).send();
 }
@@ -267,7 +267,7 @@ void FetchChannelMessages(
 		if (json.isEmpty()) {
 			continue;
 		}
-		if (found && message.date <= best.messageDate) {
+		if (found && message.id <= best.messageId) {
 			continue;
 		}
 		found = true;
@@ -354,7 +354,13 @@ void RunLeaderElection(
 	const auto waitMs = kElectionWaitMs + SyncGhostExtraWaitMs(session);
 	PostLockClaim(session, channel, sessionHash);
 	base::call_delayed(waitMs, session, [=] {
-		FetchChannelMessages(session, channel, [=](QVector<ParsedMessage> messages) {
+		FetchChannelMessages(session, channel, [=](QVector<ParsedMessage> messages, QString error) {
+			if (!error.isEmpty()) {
+				if (done) {
+					done(false, error);
+				}
+				return;
+			}
 			const auto claims = ParseLockClaims(messages);
 			if (WeWinElection(claims, sessionHash)) {
 				if (done) {
@@ -417,6 +423,55 @@ void PostManifest(
 	ForceGhostOffline(session);
 }
 
+// Document uploads are asynchronous, so the walk keeps its remaining work in a
+// state object that every reply callback owns. The previous version stored a
+// `std::function` inside the `shared_ptr` that function itself captured, which
+// formed a reference cycle: every sync leaked the compressed snapshot of the
+// whole database forever.
+struct ShardUploadState {
+	not_null<Main::Session*> session;
+	not_null<ChannelData*> channel;
+	std::vector<EncryptedDbShard> shards;
+	SyncManifest manifest;
+	size_t index = 0;
+	Fn<void(bool ok, QString error)> done;
+};
+
+void UploadShardStep(std::shared_ptr<ShardUploadState> state) {
+	if (state->index >= state->shards.size()) {
+		PostManifest(state->session, state->channel, state->manifest);
+		if (state->done) {
+			state->done(true, {});
+		}
+		return;
+	}
+	const auto &shard = state->shards[state->index];
+	UploadEncryptedDocument(
+		state->session,
+		state->channel,
+		shard.encrypted,
+		shard.fileName,
+		[state](bool ok, SyncDocumentRef ref, QString error) mutable {
+			if (!ok) {
+				if (state->done) {
+					state->done(false, error);
+				}
+				return;
+			}
+			// Re-index instead of capturing the reference: the vector may
+			// reallocate and the callback may outlive this frame.
+			const auto &uploaded = state->shards[state->index];
+			state->manifest.shards.push_back({
+				.kind = uploaded.kind,
+				.document = ref,
+				.dateFrom = uploaded.dateFrom,
+				.dateTo = uploaded.dateTo,
+			});
+			++state->index;
+			UploadShardStep(std::move(state));
+		});
+}
+
 void UploadShardsSequential(
 		not_null<Main::Session*> session,
 		not_null<ChannelData*> channel,
@@ -429,44 +484,17 @@ void UploadShardsSequential(
 		}
 		return;
 	}
-	auto manifest = SyncManifest{
-		.generation = int(base::unixtime::now()),
-		.sessionHash = sessionHash,
-	};
-	auto index = std::make_shared<size_t>(0);
-	const auto uploadNext = std::make_shared<Fn<void()>>();
-	*uploadNext = [=]() mutable {
-		if (*index >= shards.size()) {
-			PostManifest(session, channel, manifest);
-			if (done) {
-				done(true, {});
-			}
-			return;
-		}
-		const auto &shard = shards[*index];
-		UploadEncryptedDocument(
-			session,
-			channel,
-			shard.encrypted,
-			shard.fileName,
-			[=](bool ok, SyncDocumentRef ref, QString error) mutable {
-				if (!ok) {
-					if (done) {
-						done(false, error);
-					}
-					return;
-				}
-				manifest.shards.push_back({
-					.kind = shard.kind,
-					.document = ref,
-					.dateFrom = shard.dateFrom,
-					.dateTo = shard.dateTo,
-				});
-				++(*index);
-				(*uploadNext)();
-			});
-	};
-	(*uploadNext)();
+	UploadShardStep(std::make_shared<ShardUploadState>(ShardUploadState{
+		.session = session,
+		.channel = channel,
+		.shards = std::move(shards),
+		.manifest = SyncManifest{
+			.generation = int(base::unixtime::now()),
+			.sessionHash = sessionHash,
+		},
+		.index = 0,
+		.done = std::move(done),
+	}));
 }
 
 void FindExistingSyncChannel(
@@ -613,7 +641,13 @@ void RunSyncDownload(
 		}
 		return;
 	}
-	FetchChannelMessages(session, channel, [=](QVector<ParsedMessage> messages) {
+	FetchChannelMessages(session, channel, [=](QVector<ParsedMessage> messages, QString error) {
+		if (!error.isEmpty()) {
+			if (done) {
+				done(false, error);
+			}
+			return;
+		}
 		const auto manifest = ParseLatestManifest(messages);
 		if (!manifest) {
 			if (done) {
@@ -654,7 +688,13 @@ void RunSyncUpload(
 				}
 				return;
 			}
-			RunSyncDownload(session, syncKey, [=](bool, QString) {
+			RunSyncDownload(session, syncKey, [=](bool applied, QString error) {
+				if (!applied) {
+					if (done) {
+						done(false, error);
+					}
+					return;
+				}
 				const auto sessionHash = SessionHash(session);
 				const auto shards = BuildEncryptedDatabaseShards(syncKey);
 				UploadShardsSequential(
