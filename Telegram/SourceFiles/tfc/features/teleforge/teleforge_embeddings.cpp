@@ -1,6 +1,7 @@
 #include "tfc/features/teleforge/teleforge_embeddings.h"
 
 #include "tfc/features/teleforge/teleforge_llama_runtime.h"
+#include "tfc/features/teleforge/teleforge_openai_models.h"
 
 #include "logs.h"
 
@@ -67,7 +68,9 @@ HttpEmbeddingProvider::HttpEmbeddingProvider(
 		QUrl embeddingsEndpoint,
 		QString modelId,
 		QString apiKey)
-: _endpoint(std::move(embeddingsEndpoint))
+: _endpoint(QUrl(OpenAiEndpointUrl(
+	embeddingsEndpoint.toString(),
+	u"embeddings"_q)))
 , _modelId(std::move(modelId))
 , _apiKey(std::move(apiKey).trimmed()) {
 }

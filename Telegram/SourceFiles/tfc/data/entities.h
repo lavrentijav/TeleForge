@@ -25,6 +25,9 @@ public:
 	int flags;
 	int editDate;
 	int views;
+	/// Total reactions on the message; captured with the snapshot so the
+	/// archive shows the real engagement instead of zero.
+	int reactionsCount;
 	int fwdFlags;
 	TfId fwdFromId;
 	std::string fwdName;

@@ -331,6 +331,19 @@ QByteArray DeriveSyncKey(
 	return key;
 }
 
+QByteArray DeriveAccountKey(
+		const QByteArray &passphrase,
+		const QByteArray &accountSalt) {
+	if (passphrase.isEmpty() || accountSalt.size() < 16) {
+		return {};
+	}
+	return Pbkdf2Sha256(
+		passphrase,
+		accountSalt,
+		kPbkdf2Iterations,
+		kKeySize);
+}
+
 QByteArray DeviceSecret() {
 	const auto lock = std::unique_lock(g_mutex);
 	return DeviceSecretLocked();

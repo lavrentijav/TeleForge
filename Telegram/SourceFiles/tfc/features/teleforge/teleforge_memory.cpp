@@ -1,6 +1,7 @@
 #include "tfc/features/teleforge/teleforge_memory.h"
 
 #include "tfc/features/sync/teleforge_sync.h"
+#include "tfc/features/teleforge/teleforge_ai_worker.h"
 #include "tfc/features/teleforge/teleforge_core.h"
 #include "tfc/features/teleforge/teleforge_embeddings.h"
 #include "tfc/features/teleforge/teleforge_rerank.h"
@@ -14,9 +15,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include <condition_variable>
-#include <mutex>
-
 #include <crl/crl.h>
 
 #include <QtCore/QCryptographicHash>
@@ -27,6 +25,8 @@
 
 namespace TeleForge {
 namespace {
+
+constexpr auto kEmbeddingTextMaxChars = 512;
 
 [[nodiscard]] QString ScopeToString(MemoryScope scope) {
 	switch (scope) {
@@ -63,6 +63,21 @@ namespace {
 	return parts.join("\n");
 }
 
+[[nodiscard]] QString TruncateForEmbedding(QString text) {
+	text = text.trimmed();
+	return (text.size() <= kEmbeddingTextMaxChars)
+		? text
+		: text.left(kEmbeddingTextMaxChars);
+}
+
+// Embeddings only see the short fields: a full digest is expensive there and
+// dilutes the vector, so `details` stays for the rerank pool and the prompt.
+[[nodiscard]] QString EmbeddingText(
+		const QString &title,
+		const QString &summary) {
+	return TruncateForEmbedding(CanonicalText(title, summary, QString()));
+}
+
 [[nodiscard]] QString MergeText(const QString &current, const QString &incoming) {
 	if (current.trimmed().isEmpty()) {
 		return incoming.trimmed();
@@ -89,6 +104,8 @@ namespace {
 		.scope = ScopeFromString(record.scopeType),
 		.chatId = record.chatId,
 		.userId = record.userId,
+		.sourcePeerId = record.sourcePeerId,
+		.sourceMessageId = record.sourceMessageId,
 		.title = QString::fromStdString(record.title),
 		.summary = QString::fromStdString(record.summary),
 		.details = QString::fromStdString(record.details),
@@ -184,57 +201,35 @@ void SortSnippetsByScore(std::vector<RetrievedMemorySnippet> &list) {
 	});
 }
 
-void ApplyRerankPoolIfConfigured(
-		const QString &query,
-		double decayPerDay,
-		std::vector<RetrievedMemorySnippet> &list) {
-	if (list.empty()) {
-		return;
+[[nodiscard]] QHash<int, const std::vector<char>*> EmbeddingBlobs(
+		const Storage::MemoryState &state) {
+	auto result = QHash<int, const std::vector<char>*>();
+	result.reserve(int(state.embeddings.size()));
+	for (const auto &record : state.embeddings) {
+		result.insert(record.memoryId, &record.vectorBlob);
 	}
-	auto cfg = CurrentRerankConfig();
-	if (cfg.endpointUrl.trimmed().isEmpty()
-		&& cfg.apiKind != RerankApiKind::NativeEmbeddings) {
-		return;
+	return result;
+}
+
+[[nodiscard]] QHash<int, RetrievedMemorySnippet> SnippetScoresById(
+		const std::vector<RetrievedMemorySnippet> &list) {
+	auto result = QHash<int, RetrievedMemorySnippet>();
+	result.reserve(int(list.size()));
+	for (const auto &snippet : list) {
+		result.insert(snippet.entry.id, snippet);
 	}
-	if (cfg.modelPath.trimmed().isEmpty()) {
-		cfg.modelPath = DefaultTeleForgeRerankGgufPath();
-	}
-	constexpr auto kPool = size_t(128);
-	SortSnippetsByScore(list);
-	const auto n = std::min(kPool, list.size());
-	auto texts = QStringList();
-	for (size_t i = 0; i < n; ++i) {
-		texts.push_back(CanonicalText(
-			list[i].entry.title,
-			list[i].entry.summary,
-			list[i].entry.details));
-	}
-	const auto queryCopy = query;
-	const auto cfgCopy = cfg;
-	std::optional<std::vector<float>> scores;
-	{
-		auto mutex = std::mutex();
-		auto cv = std::condition_variable();
-		auto done = false;
-		crl::async([&] {
-			const auto result = HttpRerankScores(queryCopy, texts, cfgCopy);
-			{
-				const auto lock = std::unique_lock(mutex);
-				scores = result;
-				done = true;
-			}
-			cv.notify_one();
-		});
-		auto lock = std::unique_lock(mutex);
-		cv.wait(lock, [&] { return done; });
-	}
-	if (!scores || scores->size() != n) {
-		return;
-	}
-	for (size_t i = 0; i < n; ++i) {
-		const auto sim = std::clamp((*scores)[i], 0.f, 1.f);
-		list[i].similarity = sim;
-		list[i].effectiveScore = BuildEffectiveScore(sim, list[i].entry, decayPerDay);
+	return result;
+}
+
+void ApplySnippetScores(
+		std::vector<RetrievedMemorySnippet> &list,
+		const QHash<int, RetrievedMemorySnippet> &scores) {
+	for (auto &snippet : list) {
+		const auto i = scores.constFind(snippet.entry.id);
+		if (i != scores.cend()) {
+			snippet.similarity = i->similarity;
+			snippet.effectiveScore = i->effectiveScore;
+		}
 	}
 	SortSnippetsByScore(list);
 }
@@ -312,59 +307,18 @@ void EnqueueSyncEvent(const QString &eventType, const MemoryEntry &entry) {
 	}
 }
 
-} // namespace
+// A row ready to be written: everything the main thread still has to do.
+struct MemoryWritePlan {
+	Storage::MemoryItemRecord record;
+	EmbeddingVector embedding;
+	MemoryEntry entry;
+	QString eventType;
+};
 
-MemorySettings LoadMemorySettings(long long chatId) {
-	const auto settingsRecord = Storage::effectivePerChatSettings(chatId);
-	return {
-		.enabled = settingsRecord.memoryReadEnabled,
-		.writeEnabled = settingsRecord.memoryWriteEnabled,
-		.aiAnswer = settingsRecord.aiAnswer,
-		.globalTopK = settingsRecord.globalMemoryTopK,
-		.chatTopK = settingsRecord.chatMemoryTopK,
-		.userTopK = settingsRecord.userMemoryTopK,
-		.appendixTopK = settingsRecord.memoryAppendixTopK,
-		.recentSummaryLimit = settingsRecord.recentSummaryLimit,
-		.stableFactsLimit = settingsRecord.stableFactsLimit,
-		.decayPerDay = settingsRecord.memoryDecayPerDay,
-		.maxMemoryBlockChars = settingsRecord.maxMemoryBlockChars,
-	};
-}
-
-std::vector<MemoryEntry> ListMemories(
-		std::optional<MemoryScope> scope,
-		std::optional<long long> chatId,
-		std::optional<long long> userId,
-		bool includeHidden) {
-	const auto records = Storage::loadMemoryItems();
-	auto result = std::vector<MemoryEntry>();
-	for (const auto &record : records) {
-		const auto entry = FromRecord(record);
-		if (!includeHidden && entry.manualHidden) {
-			continue;
-		}
-		if (scope.has_value() && entry.scope != *scope) {
-			continue;
-		}
-		if (chatId.has_value() && entry.chatId != chatId) {
-			continue;
-		}
-		if (userId.has_value() && entry.userId != userId) {
-			continue;
-		}
-		result.push_back(entry);
-	}
-	return result;
-}
-
-std::optional<MemoryEntry> GetMemory(int id) {
-	if (const auto record = Storage::loadMemoryItem(id)) {
-		return FromRecord(*record);
-	}
-	return std::nullopt;
-}
-
-MemoryEntry UpsertMemory(const MemoryUpsertRequest &request) {
+[[nodiscard]] std::optional<MemoryWritePlan> PlanMemoryWrite(
+		const MemoryUpsertRequest &request,
+		const Storage::MemoryState &state,
+		const Fn<bool()> &cancelled) {
 	auto incoming = MemoryEntry();
 	incoming.scope = request.scope;
 	incoming.chatId = request.chatId;
@@ -384,30 +338,34 @@ MemoryEntry UpsertMemory(const MemoryUpsertRequest &request) {
 
 	const auto canonical = CanonicalText(incoming.title, incoming.summary, incoming.details);
 	incoming.contentHash = ComputeHash(canonical);
-	const auto queryEmbedding = BuildLocalEmbedding(canonical);
+	const auto queryEmbedding = BuildLocalEmbedding(
+		EmbeddingText(incoming.title, incoming.summary));
+	if (cancelled && cancelled()) {
+		return std::nullopt;
+	}
 
+	const auto blobs = EmbeddingBlobs(state);
 	auto bestSimilarity = -1.0;
-	std::optional<Storage::MemoryItemRecord> bestRecord;
-	for (const auto &record : Storage::loadMemoryItems()) {
+	auto bestRecord = std::optional<const Storage::MemoryItemRecord*>();
+	for (const auto &record : state.items) {
 		if (!SameScope(record, request.scope, request.chatId, request.userId)) {
 			continue;
 		}
-		const auto storedEmbedding = Storage::loadMemoryEmbedding(record.id);
-		if (!storedEmbedding.has_value()) {
+		const auto blob = blobs.constFind(record.id);
+		if (blob == blobs.cend()) {
 			continue;
 		}
 		const auto similarity = CosineSimilarity(
 			queryEmbedding.values,
-			DeserializeEmbedding(storedEmbedding->vectorBlob));
+			DeserializeEmbedding(**blob));
 		if (similarity > bestSimilarity) {
 			bestSimilarity = similarity;
-			bestRecord = record;
+			bestRecord = &record;
 		}
 	}
 
-	if (bestRecord.has_value()
-		&& bestSimilarity >= kMemoryNearDuplicateMergeSimilarity) {
-		auto merged = FromRecord(*bestRecord);
+	if (bestRecord && bestSimilarity >= kMemoryNearDuplicateMergeSimilarity) {
+		auto merged = FromRecord(**bestRecord);
 		merged.title = MergeText(merged.title, incoming.title);
 		merged.summary = MergeText(merged.summary, incoming.summary);
 		merged.details = MergeText(merged.details, incoming.details);
@@ -420,89 +378,71 @@ MemoryEntry UpsertMemory(const MemoryUpsertRequest &request) {
 		merged.contentHash = ComputeHash(
 			CanonicalText(merged.title, merged.summary, merged.details));
 
-		Storage::upsertMemoryItem(ToRecord(
-			merged,
-			request.sourcePeerId,
-			request.sourceMessageId));
-		PersistEmbedding(merged.id, BuildLocalEmbedding(
-			CanonicalText(merged.title, merged.summary, merged.details)));
-		EnqueueSyncEvent("merge", merged);
-		VectorDb::facts().invalidate();
-		return merged;
+		auto plan = MemoryWritePlan{
+			.entry = merged,
+			.eventType = QStringLiteral("merge"),
+		};
+		plan.record = ToRecord(merged, request.sourcePeerId, request.sourceMessageId);
+		plan.embedding = BuildLocalEmbedding(
+			EmbeddingText(merged.title, merged.summary));
+		return plan;
 	}
 
-	incoming.id = Storage::upsertMemoryItem(ToRecord(
-		incoming,
-		request.sourcePeerId,
-		request.sourceMessageId));
-	PersistEmbedding(incoming.id, queryEmbedding);
-	EnqueueSyncEvent("create", incoming);
+	auto plan = MemoryWritePlan{
+		.entry = incoming,
+		.eventType = QStringLiteral("create"),
+	};
+	plan.record = ToRecord(incoming, request.sourcePeerId, request.sourceMessageId);
+	plan.embedding = queryEmbedding;
+	return plan;
+}
+
+[[nodiscard]] MemoryEntry CommitMemoryWrite(MemoryWritePlan plan) {
+	const auto id = Storage::upsertMemoryItem(plan.record);
+	auto entry = std::move(plan.entry);
+	if (!id) {
+		return entry;
+	}
+	entry.id = id;
+	PersistEmbedding(id, plan.embedding);
+	EnqueueSyncEvent(plan.eventType, entry);
 	VectorDb::facts().invalidate();
-	return incoming;
+	return entry;
 }
 
-bool UpdateMemory(const MemoryEntry &entry) {
-	auto existing = Storage::loadMemoryItem(entry.id);
-	if (!existing.has_value()) {
-		return false;
-	}
-	auto updated = entry;
-	updated.updatedAt = Now();
-	updated.contentHash = ComputeHash(
-		CanonicalText(updated.title, updated.summary, updated.details));
-	Storage::upsertMemoryItem(ToRecord(
-		updated,
-		existing->sourcePeerId,
-		existing->sourceMessageId));
-	PersistEmbedding(updated.id, BuildLocalEmbedding(
-		CanonicalText(updated.title, updated.summary, updated.details)));
-	EnqueueSyncEvent("update", updated);
-	VectorDb::facts().invalidate();
-	return true;
-}
-
-bool HideMemory(int id, bool hidden) {
-	auto existing = GetMemory(id);
-	if (!existing.has_value()) {
-		return false;
-	}
-	auto updated = *existing;
-	updated.manualHidden = hidden;
-	return UpdateMemory(updated);
-}
-
-void TouchMemory(int id) {
-	auto existing = GetMemory(id);
-	if (!existing.has_value()) {
-		return;
-	}
-	auto updated = *existing;
-	updated.lastAccessAt = Now();
-	updated.updatedAt = Now();
-	updated.accessCount += 1;
-	UpdateMemory(updated);
-}
-
-RetrievedMemoryContext BuildMemoryContext(const RetrievalRequest &request) {
-	auto context = RetrievedMemoryContext();
+[[nodiscard]] std::optional<RetrievedMemoryContext> ComputeMemoryContext(
+		const RetrievalRequest &request,
+		Storage::MemoryState state,
+		const Fn<bool()> &cancelled) {
 	if (!request.settings.enabled) {
-		return context;
+		return RetrievedMemoryContext();
+	}
+	if (cancelled && cancelled()) {
+		return std::nullopt;
 	}
 
-	const auto queryEmbedding = BuildLocalEmbedding(request.queryText);
+	// The query arrives as a transcript digest; the retrieval builder keeps its
+	// text, only the string handed to the embedding call is capped.
+	const auto queryEmbedding = BuildLocalEmbedding(
+		TruncateForEmbedding(request.queryText));
 	auto global = std::vector<RetrievedMemorySnippet>();
 	auto chat = std::vector<RetrievedMemorySnippet>();
 	auto appendix = std::vector<RetrievedMemorySnippet>();
 	auto userBuckets = QHash<long long, std::vector<RetrievedMemorySnippet>>();
+	const auto blobs = EmbeddingBlobs(state);
 
-	for (const auto &entry : ListMemories(std::nullopt, std::nullopt, std::nullopt, false)) {
-		const auto embeddingRecord = Storage::loadMemoryEmbedding(entry.id);
-		if (!embeddingRecord.has_value()) {
+	for (const auto &record : state.items) {
+		if (record.manualHidden) {
 			continue;
 		}
+		const auto blob = blobs.constFind(record.id);
+		if (blob == blobs.cend()) {
+			continue;
+		}
+		const auto entry = FromRecord(record);
 		const auto similarity = CosineSimilarity(
 			queryEmbedding.values,
-			DeserializeEmbedding(embeddingRecord->vectorBlob));
+			DeserializeEmbedding(**blob));
 		auto snippet = RetrievedMemorySnippet{
 			.entry = entry,
 			.similarity = similarity,
@@ -526,30 +466,29 @@ RetrievedMemoryContext BuildMemoryContext(const RetrievalRequest &request) {
 		appendix.push_back(snippet);
 	}
 
-	SortSnippetsByScore(global);
-	SortSnippetsByScore(chat);
-	SortSnippetsByScore(appendix);
+	for (auto *list : { &global, &chat, &appendix }) {
+		SortSnippetsByScore(*list);
+	}
 	for (auto i = userBuckets.begin(); i != userBuckets.end(); ++i) {
 		SortSnippetsByScore(i.value());
 	}
 
-	ApplyRerankPoolIfConfigured(
-		request.queryText,
-		request.settings.decayPerDay,
-		global);
-	ApplyRerankPoolIfConfigured(
-		request.queryText,
-		request.settings.decayPerDay,
-		chat);
-	ApplyRerankPoolIfConfigured(
-		request.queryText,
-		request.settings.decayPerDay,
-		appendix);
-	for (auto i = userBuckets.begin(); i != userBuckets.end(); ++i) {
-		ApplyRerankPoolIfConfigured(
+	// One rerank for the whole candidate pool instead of one per bucket.
+	if (!appendix.empty()
+		&& RerankPoolOnWorker(
+			appendix,
 			request.queryText,
 			request.settings.decayPerDay,
-			i.value());
+			cancelled)) {
+		const auto byId = SnippetScoresById(appendix);
+		for (auto *list : { &global, &chat }) {
+			ApplySnippetScores(*list, byId);
+		}
+		for (auto &bucket : userBuckets) {
+			ApplySnippetScores(bucket, byId);
+		}
+	} else if (cancelled && cancelled()) {
+		return std::nullopt;
 	}
 
 	if (global.size() > static_cast<size_t>(request.settings.globalTopK)) {
@@ -559,6 +498,7 @@ RetrievedMemoryContext BuildMemoryContext(const RetrievalRequest &request) {
 		chat.resize(request.settings.chatTopK);
 	}
 
+	auto context = RetrievedMemoryContext();
 	context.globalBlock = BuildBlock(
 		"Global memory",
 		global,
@@ -636,6 +576,232 @@ RetrievedMemoryContext BuildMemoryContext(const RetrievalRequest &request) {
 		appendixFiltered.end());
 
 	return context;
+}
+
+} // namespace
+
+MemorySettings LoadMemorySettings(long long chatId) {
+	const auto settingsRecord = Storage::effectivePerChatSettings(chatId);
+	return {
+		.enabled = settingsRecord.memoryReadEnabled,
+		.writeEnabled = settingsRecord.memoryWriteEnabled,
+		.aiAnswer = settingsRecord.aiAnswer,
+		.globalTopK = settingsRecord.globalMemoryTopK,
+		.chatTopK = settingsRecord.chatMemoryTopK,
+		.userTopK = settingsRecord.userMemoryTopK,
+		.appendixTopK = settingsRecord.memoryAppendixTopK,
+		.recentSummaryLimit = settingsRecord.recentSummaryLimit,
+		.stableFactsLimit = settingsRecord.stableFactsLimit,
+		.decayPerDay = settingsRecord.memoryDecayPerDay,
+		.maxMemoryBlockChars = settingsRecord.maxMemoryBlockChars,
+	};
+}
+
+std::vector<MemoryEntry> ListMemories(
+		std::optional<MemoryScope> scope,
+		std::optional<long long> chatId,
+		std::optional<long long> userId,
+		bool includeHidden) {
+	const auto records = Storage::loadMemoryItems();
+	auto result = std::vector<MemoryEntry>();
+	for (const auto &record : records) {
+		const auto entry = FromRecord(record);
+		if (!includeHidden && entry.manualHidden) {
+			continue;
+		}
+		if (scope.has_value() && entry.scope != *scope) {
+			continue;
+		}
+		if (chatId.has_value() && entry.chatId != chatId) {
+			continue;
+		}
+		if (userId.has_value() && entry.userId != userId) {
+			continue;
+		}
+		result.push_back(entry);
+	}
+	return result;
+}
+
+std::optional<MemoryEntry> GetMemory(int id) {
+	if (const auto record = Storage::loadMemoryItem(id)) {
+		return FromRecord(*record);
+	}
+	return std::nullopt;
+}
+
+MemoryEntry UpsertMemory(const MemoryUpsertRequest &request) {
+	const auto state = Storage::loadMemoryState();
+	auto plan = PlanMemoryWrite(request, state, {});
+	if (!plan) {
+		return MemoryEntry();
+	}
+	return CommitMemoryWrite(std::move(*plan));
+}
+
+bool UpdateMemory(const MemoryEntry &entry) {
+	auto existing = Storage::loadMemoryItem(entry.id);
+	if (!existing.has_value()) {
+		return false;
+	}
+	auto updated = entry;
+	updated.updatedAt = Now();
+	updated.contentHash = ComputeHash(
+		CanonicalText(updated.title, updated.summary, updated.details));
+	const auto textChanged = (updated.contentHash
+		!= QString::fromStdString(existing->contentHash));
+	Storage::upsertMemoryItem(ToRecord(
+		updated,
+		existing->sourcePeerId,
+		existing->sourceMessageId));
+	// Pin, hide and touch only bump counters, but this used to re-embed the
+	// entry every time: an unchanged fact ran a full native/HTTP embedding pass
+	// on the UI thread, which froze typing and animations.
+	if (textChanged) {
+		PersistEmbedding(updated.id, BuildLocalEmbedding(
+			EmbeddingText(updated.title, updated.summary)));
+	}
+	EnqueueSyncEvent("update", updated);
+	VectorDb::facts().invalidate();
+	return true;
+}
+
+bool HideMemory(int id, bool hidden) {
+	auto existing = GetMemory(id);
+	if (!existing.has_value()) {
+		return false;
+	}
+	auto updated = *existing;
+	updated.manualHidden = hidden;
+	return UpdateMemory(updated);
+}
+
+void TouchMemory(int id) {
+	auto existing = GetMemory(id);
+	if (!existing.has_value()) {
+		return;
+	}
+	auto updated = *existing;
+	updated.lastAccessAt = Now();
+	updated.updatedAt = Now();
+	updated.accessCount += 1;
+	UpdateMemory(updated);
+}
+
+RetrievedMemoryContext BuildMemoryContext(const RetrievalRequest &request) {
+	auto state = request.settings.enabled
+		? Storage::loadMemoryState()
+		: Storage::MemoryState();
+	return ComputeMemoryContext(request, std::move(state), {}).value_or(
+		RetrievedMemoryContext());
+}
+
+bool RerankPoolOnWorker(
+		std::vector<RetrievedMemorySnippet> &list,
+		const QString &query,
+		double decayPerDay,
+		Fn<bool()> cancelled) {
+	if (list.empty()) {
+		return true;
+	}
+	auto cfg = CurrentRerankConfig();
+	if (cfg.endpointUrl.trimmed().isEmpty()
+		&& cfg.apiKind != RerankApiKind::NativeEmbeddings) {
+		return true;
+	}
+	if (cfg.modelPath.trimmed().isEmpty()) {
+		cfg.modelPath = DefaultTeleForgeRerankGgufPath();
+	}
+	// Reranking is the expensive part (one llama_decode per document with the
+	// native provider), and every bucket keeps at most 8 rows afterwards.
+	constexpr auto kPool = size_t(kMaxEmbeddingBatchDocuments);
+	SortSnippetsByScore(list);
+	const auto n = std::min(kPool, list.size());
+	auto texts = QStringList();
+	texts.reserve(int(n));
+	for (auto i = size_t(0); i != n; ++i) {
+		texts.push_back(CanonicalText(
+			list[i].entry.title,
+			list[i].entry.summary,
+			list[i].entry.details));
+	}
+	if (cancelled && cancelled()) {
+		return false;
+	}
+	// HttpRerankScores blocks on its own nested event loop and is already batch
+	// shaped, so it runs right here instead of on a nested crl::async.
+	const auto scores = HttpRerankScores(query, texts, cfg);
+	if (cancelled && cancelled()) {
+		return false;
+	}
+	if (!scores || scores->size() != n) {
+		return false;
+	}
+	for (auto i = size_t(0); i != n; ++i) {
+		const auto sim = std::clamp((*scores)[i], 0.f, 1.f);
+		list[i].similarity = sim;
+		list[i].effectiveScore = BuildEffectiveScore(
+			sim,
+			list[i].entry,
+			decayPerDay);
+	}
+	SortSnippetsByScore(list);
+	return true;
+}
+
+void BuildMemoryContextAsync(
+		RetrievalRequest request,
+		Fn<void(RetrievedMemoryContext)> onReady) {
+	auto state = request.settings.enabled
+		? Storage::loadMemoryState()
+		: Storage::MemoryState();
+	const auto key = Ai::ContextKey(request.chatId);
+	Ai::Worker::Instance().PostCoalesced(
+		key,
+		[request = std::move(request),
+			state = std::move(state),
+			onReady = std::move(onReady)](Ai::TaskId id) mutable {
+			auto context = ComputeMemoryContext(request, std::move(state), [id] {
+				return Ai::Worker::Instance().Cancelled(id);
+			});
+			if (!context) {
+				return;
+			}
+			crl::on_main(&Ai::Worker::Instance(), [
+				onReady = std::move(onReady),
+				context = std::move(*context)
+			]() mutable {
+				if (onReady) {
+					onReady(std::move(context));
+				}
+			});
+		});
+}
+
+void UpsertMemoryAsync(
+		MemoryUpsertRequest request,
+		Fn<void(MemoryEntry)> onDone) {
+	auto state = Storage::loadMemoryState();
+	Ai::Worker::Instance().Post(
+		[request = std::move(request),
+			state = std::move(state),
+			onDone = std::move(onDone)](Ai::TaskId id) mutable {
+			auto plan = PlanMemoryWrite(request, state, [id] {
+				return Ai::Worker::Instance().Cancelled(id);
+			});
+			if (!plan) {
+				return;
+			}
+			crl::on_main(&Ai::Worker::Instance(), [
+				plan = std::move(*plan),
+				onDone = std::move(onDone)
+			]() mutable {
+				auto entry = CommitMemoryWrite(std::move(plan));
+				if (onDone) {
+					onDone(std::move(entry));
+				}
+			});
+		});
 }
 
 } // namespace TeleForge

@@ -224,17 +224,24 @@ WHERE EXISTS (
 		AND r.chatId = PeerArchiveChatMembership.chatId);
 )SQL",
 	};
+	if (!Exec(live, "BEGIN;")) {
+		(void)Exec(live, "DETACH remote;");
+		return false;
+	}
+	const auto rollback = [&] {
+		(void)Exec(live, "ROLLBACK;");
+		(void)Exec(live, "DETACH remote;");
+		return false;
+	};
 	for (const auto *query : coreQueries) {
 		if (!Exec(live, query)) {
-			(void)Exec(live, "DETACH remote;");
-			return false;
+			return rollback();
 		}
 	}
 	if (RemoteTableExists(live, "PeerArchiveProfile")) {
 		for (const auto *query : peerArchiveQueries) {
 			if (!Exec(live, query)) {
-				(void)Exec(live, "DETACH remote;");
-				return false;
+				return rollback();
 			}
 		}
 		if (RemoteTableExists(live, "PeerArchiveBio")) {
@@ -245,10 +252,12 @@ WHERE NOT EXISTS (
 	SELECT 1 FROM PeerArchiveBio l
 	WHERE l.peerId = r.peerId AND l.bio = r.bio);
 )SQL")) {
-				(void)Exec(live, "DETACH remote;");
-				return false;
+				return rollback();
 			}
 		}
+	}
+	if (!Exec(live, "COMMIT;")) {
+		return rollback();
 	}
 	return Exec(live, "DETACH remote;");
 }
@@ -314,6 +323,7 @@ bool ApplyEncryptedDatabaseShard(
 			SQLITE_OPEN_READWRITE,
 			nullptr) != SQLITE_OK
 		|| !live) {
+		sqlite3_close(live);
 		QFile::remove(*tempPath);
 		return false;
 	}

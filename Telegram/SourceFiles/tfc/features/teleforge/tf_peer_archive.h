@@ -42,6 +42,16 @@ struct ArchivedUserRow {
 	QString subtitle;
 	QString userpicPath;
 	int deletedUserpics = 0;
+	int lastSeenAt = 0;
+	QString searchBlob;
+};
+
+/// One slice of the cached archive snapshot: `total` counts every match in the
+/// whole snapshot, `rows` holds at most the requested page. Filtering, sorting
+/// and paging all happen in memory, never in SQL.
+struct ArchivedUsersPage {
+	std::vector<ArchivedUserRow> rows;
+	int total = 0;
 };
 
 struct ChatMembershipEntry {
@@ -118,9 +128,16 @@ void queueMessageAuthor(
 	MsgId messageId);
 
 [[nodiscard]] ProfileSnapshot loadProfile(long long peerStorageId);
-[[nodiscard]] std::vector<ArchivedUserRow> searchArchivedUsers(
+
+/// One bulk pass over the archive database, cached for 10 minutes. Filtering
+/// and sorting happen on the returned snapshot, never in SQL.
+[[nodiscard]] const std::vector<ArchivedUserRow> &CachedArchivedUsers(
+	not_null<Main::Session*> session);
+void InvalidateArchivedUsersCache();
+[[nodiscard]] ArchivedUsersPage searchArchivedUsers(
 	not_null<Main::Session*> session,
-	const QString &query);
+	const QString &query,
+	int limit = 0);
 void refreshMembershipFromApi(
 	not_null<Main::Session*> session,
 	not_null<UserData*> user,
@@ -129,5 +146,6 @@ void refreshMembershipFromApi(
 
 void noteChatPeerObserved(not_null<PeerData*> chatPeer);
 [[nodiscard]] QString chatUserpicArchivePath(long long chatStorageId);
+[[nodiscard]] QImage loadAvatarMedia(not_null<UserData*> user, long long photoId);
 
 } // namespace TeleForge::PeerArchive

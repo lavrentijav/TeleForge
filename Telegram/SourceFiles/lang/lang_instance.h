@@ -88,14 +88,15 @@ public:
 	}
 
 	QString getValue(ushort key) const {
-		Expects(key < _values.size());
-
-		return _values[key];
+		return (key < _values.size())
+			? _values[key]
+			: QString();
 	}
 	QString getNonDefaultValue(const QByteArray &key) const;
 	bool isNonDefaultPlural(ushort key) const {
-		Expects(key + 5 < _nonDefaultSet.size());
-
+		if (key + 5 >= _nonDefaultSet.size()) {
+			return false;
+		}
 		return _nonDefaultSet[key]
 			|| _nonDefaultSet[key + 1]
 			|| _nonDefaultSet[key + 2]

@@ -28,11 +28,32 @@ struct SyncMessageRow {
 [[nodiscard]] std::vector<SyncMessageRow> CollectMessageRows(
 	const QByteArray &key);
 
+// Same as CollectMessageRows, but only rows not yet confirmed as uploaded to
+// `backend` (a stable name such as "pg" or "mysql"). Delta upload: a row is
+// marked after the remote write succeeds, so a failed run is retried.
+[[nodiscard]] std::vector<SyncMessageRow> CollectPendingMessageRows(
+	const QByteArray &key,
+	const QString &backend);
+
+// Confirmed uploads belong to one destination, account and encryption key.
+[[nodiscard]] QString UploadScope(
+	const QByteArray &key,
+	const QString &connection,
+	const QByteArray &tenant);
+
+// Forgets every confirmed upload, so the next upload resends all rows. Needed
+// after the archive key changes: remote rows still hold the old ciphertext.
+void ForgetUploadedRows();
+
+// Records rows as confirmed-uploaded for `backend`. Call only after success.
+void MarkMessageRowsUploaded(
+	const std::vector<SyncMessageRow> &rows,
+	const QString &backend);
+
 // Decrypts rows and merges them into the local unified DB (idempotent, keyed on
-// contentHash — never overwrites, only inserts missing). Returns how many new
-// rows were inserted. MUST run on the main thread. The remote DB is only a
-// replica: a failure here never affects data already stored locally.
-int ApplyMessageRows(
+// contentHash and event type). Returns false if any row could not be applied.
+// MUST run on the main thread. Successfully applied rows can be retried safely.
+bool ApplyMessageRows(
 	const std::vector<SyncMessageRow> &rows,
 	const QByteArray &key);
 

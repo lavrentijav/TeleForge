@@ -117,6 +117,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "tfc/utils/telegram_helpers.h"
 #include "tfc/features/forward/tf_forward.h"
 #include "tfc/features/spy/online_tracker.h"
+#include "tfc/features/spy/exact_presence.h"
 
 
 namespace {
@@ -2233,6 +2234,10 @@ void ApiWrap::updatePrivacyLastSeens() {
 		for (const auto &status : result.v) {
 			const auto &data = status.data();
 			const auto userId = UserId(data.vuser_id());
+			TeleForge::Spy::RecordExactPresence(
+				_session->userId().bare,
+				userId.bare,
+				data.vstatus());
 			if (const auto user = _session->data().userLoaded(userId)) {
 				const auto status = LastseenFromMTP(
 					data.vstatus(),

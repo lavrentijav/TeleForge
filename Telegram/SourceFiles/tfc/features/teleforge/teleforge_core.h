@@ -50,6 +50,8 @@ struct PersonalityCore {
 	/// When true, recent images from the chat are attached to the request as
 	/// image_url parts (requires a vision-capable model).
 	bool visionEnabled = false;
+	/// Off by default: a model served without tool support aborts the stream.
+	bool toolsEnabled = false;
 	/// Cloud sync backend: 0 = Telegram sync chat, 1 = PostgreSQL, 2 = MySQL.
 	int cloudBackend = 0;
 	/// Connection string (key=value) shared by the PostgreSQL/MySQL backends.
@@ -69,6 +71,9 @@ struct PersonalityCore {
 
 PersonalityCore DefaultPersonalityCore();
 PersonalityCore BuildPersonalityCoreFromMessages(const std::vector<QString> &messages);
+
+/// The stored tools switch, read on every body build; unreadable reads as off.
+[[nodiscard]] bool AreToolsEnabled();
 
 std::optional<PersonalityCore> LoadPersonalityCore();
 void PersistPersonalityCore(const PersonalityCore &core);

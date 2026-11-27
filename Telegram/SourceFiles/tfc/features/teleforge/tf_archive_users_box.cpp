@@ -21,12 +21,47 @@
 #include <QFile>
 #include <QPainter>
 #include <QPainterPath>
+#include <QStringList>
+#include <QTimer>
+
+#include <map>
+#include <utility>
 
 namespace TeleForge::PeerArchive {
 namespace {
 
 constexpr auto kRowHeight = 56;
 constexpr auto kAvatarSize = 42;
+constexpr auto kPageSize = 100;
+
+// Decoding and downscaling once per (file, size) keeps the list smooth: the
+// previous version decoded a full-size image in every row constructor and
+// scaled it again on every repaint. The cache is bounded because the archive
+// can list hundreds of thousands of peers and every entry would otherwise
+// stay resident forever.
+[[nodiscard]] const QPixmap *CachedUserpic(const QString &path, int size) {
+	static auto cache = std::map<std::pair<QString, int>, QPixmap>();
+	constexpr auto kMaxCached = 2000;
+	const auto key = std::make_pair(path, size);
+	auto i = cache.find(key);
+	if (i == cache.end()) {
+		const auto image = QImage(path);
+		if (image.isNull()) {
+			return nullptr;
+		}
+		if (int(cache.size()) >= kMaxCached) {
+			cache.clear();
+		}
+		i = cache.emplace(
+			key,
+			QPixmap::fromImage(image.scaled(
+				size,
+				size,
+				Qt::KeepAspectRatioByExpanding,
+				Qt::SmoothTransformation))).first;
+	}
+	return &i->second;
+}
 
 class ArchivedUserListRow final : public Ui::RippleButton {
 public:
@@ -35,9 +70,6 @@ public:
 		const ArchivedUserRow &row)
 	: RippleButton(parent, st::defaultRippleAnimation)
 	, _row(row) {
-		if (QFile::exists(_row.userpicPath)) {
-			_image = QImage(_row.userpicPath);
-		}
 		resize(0, style::ConvertScale(kRowHeight));
 	}
 
@@ -58,21 +90,23 @@ protected:
 		p.setBrush(st::windowBgOver);
 		p.drawEllipse(avatarRect);
 
-		if (!_image.isNull()) {
-			p.save();
-			QPainterPath clip;
-			clip.addEllipse(avatarRect);
-			p.setClipPath(clip);
-			const auto scaled = _image.scaled(
-				avatarRect.size(),
-				Qt::KeepAspectRatioByExpanding,
-				Qt::SmoothTransformation);
-			const auto pos = QPoint(
-				avatarRect.x() + (avatarRect.width() - scaled.width()) / 2,
-				avatarRect.y() + (avatarRect.height() - scaled.height()) / 2);
-			p.drawImage(pos, scaled);
-			p.restore();
-		} else {
+		if (!_row.userpicPath.isEmpty()) {
+			if (const auto scaled = CachedUserpic(_row.userpicPath, avatarSize)) {
+				p.save();
+				QPainterPath clip;
+				clip.addEllipse(avatarRect);
+				p.setClipPath(clip);
+				const auto pos = QPoint(
+					avatarRect.x() + (avatarRect.width() - scaled->width()) / 2,
+					avatarRect.y() + (avatarRect.height() - scaled->height()) / 2);
+				p.drawPixmap(pos, *scaled);
+				p.restore();
+				_gotAvatar = true;
+			} else {
+				_gotAvatar = false;
+			}
+		}
+		if (!_gotAvatar) {
 			p.setPen(st::windowSubTextFg);
 			const auto letter = _row.displayName.isEmpty()
 				? u"?"_q
@@ -129,8 +163,7 @@ protected:
 
 private:
 	ArchivedUserRow _row;
-	QImage _image;
-
+	bool _gotAvatar = false;
 };
 
 [[nodiscard]] QString FormatCountLabel(
@@ -142,17 +175,18 @@ private:
 	return u"Найдено: %1"_q.arg(count);
 }
 
-void RebuildList(
+[[nodiscard]] int RebuildList(
 		not_null<Ui::VerticalLayout*> list,
 		not_null<Ui::FlatLabel*> counter,
 		not_null<Window::SessionController*> controller,
-		const QString &query) {
-	const auto rows = searchArchivedUsers(&controller->session(), query);
-	counter->setText(FormatCountLabel(query, int(rows.size())));
+		const QString &query,
+		int limit) {
+	const auto page = searchArchivedUsers(&controller->session(), query, limit);
+	counter->setText(FormatCountLabel(query, page.total));
 	while (list->count() > 0) {
 		delete list->widgetAt(0);
 	}
-	if (rows.empty()) {
+	if (page.rows.empty()) {
 		list->add(
 			object_ptr<Ui::FlatLabel>(
 				list,
@@ -161,9 +195,9 @@ void RebuildList(
 					: u"Ничего не найдено."_q),
 				st::boxLabel),
 			st::boxRowPadding);
-		return;
+		return 0;
 	}
-	for (const auto &row : rows) {
+	for (const auto &row : page.rows) {
 		const auto button = list->add(
 			object_ptr<ArchivedUserListRow>(list, row));
 		button->setClickedCallback([=] {
@@ -179,6 +213,7 @@ void RebuildList(
 			controller->showPeerInfo(user);
 		});
 	}
+	return page.total;
 }
 
 } // namespace
@@ -209,17 +244,42 @@ void ShowArchiveUsersBox(
 		const auto list = box->addRow(
 			object_ptr<Ui::VerticalLayout>(box));
 
+		const auto shown = std::make_shared<int>(kPageSize);
+		const auto more = box->addRow(
+			object_ptr<Ui::SettingsButton>(
+				box,
+				rpl::single(u"Показать ещё"_q),
+				st::settingsButtonNoIcon));
+
 		const auto refill = [=] {
-			RebuildList(
+			const auto total = RebuildList(
 				list,
 				counter,
 				controller,
-				search->getLastText());
+				search->getLastText(),
+				*shown);
+			more->setVisible(total > *shown);
 		};
+		more->setClickedCallback([=] {
+			*shown += kPageSize;
+			refill();
+		});
+
+		// Typing used to rebuild the whole list on every keystroke, each rebuild
+		// walking the database per user. 200 ms of debounce plus the in-memory
+		// snapshot keeps it instant.
+		auto *delay = new QTimer(box);
+		delay->setSingleShot(true);
+		delay->setInterval(200);
+		QObject::connect(delay, &QTimer::timeout, box, [=] {
+			*shown = kPageSize;
+			refill();
+		});
+
 		refill();
 
 		search->changes(
-		) | rpl::on_next([=] { refill(); }, search->lifetime());
+		) | rpl::on_next([=] { delay->start(); }, search->lifetime());
 
 		box->addButton(rpl::single(u"Закрыть"_q), [=] { box->closeBox(); });
 		box->setFocusCallback([=] { search->setFocusFast(); });

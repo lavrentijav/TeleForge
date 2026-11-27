@@ -90,6 +90,9 @@ std::pair<std::string, std::vector<char>> serializeTextWithEntities(not_null<His
 }
 
 MTPVector<MTPMessageEntity> deserializeTextWithEntities(std::vector<char> serialized) {
+	if (serialized.empty()) {
+		return MTPVector<MTPMessageEntity>();
+	}
 	return deserializeObject<MTPVector<MTPMessageEntity>>(serialized);
 }
 

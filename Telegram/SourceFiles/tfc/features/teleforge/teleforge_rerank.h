@@ -7,6 +7,9 @@
 
 namespace TeleForge {
 
+/// Hard cap on documents per embedding-style batch request.
+inline constexpr int kMaxEmbeddingBatchDocuments = 16;
+
 /// Resolved path if `gte-multilingual-reranker-base-Q8_0.gguf` exists under known locations.
 [[nodiscard]] QString DefaultTeleForgeRerankGgufPath();
 

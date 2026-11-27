@@ -1,9 +1,16 @@
 #pragma once
 
-#include "base/weak_ptr.h"
+#include "tfc/features/presence/tf_presence_queue.h"
 #include "base/basic_types.h"
+#include "rpl/producer.h"
 
+class QString;
+struct FullMsgId;
 class QWidget;
+
+namespace Data {
+struct ReactionId;
+} // namespace Data
 
 namespace Main {
 class Session;
@@ -26,7 +33,37 @@ enum class Action {
 	StartBot,
 	ChatPin,
 	Generic,
+	Read,
+	Typing,
 };
+
+// Call before optimistic UI changes. The continuation must resolve its targets
+// by ID and finish on the UI thread with the confirmed RPC result.
+// Equal keys coalesce while awaiting a decision, queued, or in flight.
+void confirm(
+	not_null<Window::SessionController*> controller,
+	QString key,
+	QString target,
+	Action action,
+	TeleForge::Presence::ActionQueue::Run run);
+
+void confirmReaction(
+	not_null<Window::SessionController*> controller,
+	FullMsgId id,
+	const Data::ReactionId &reaction,
+	bool addToRecent);
+
+void confirmMessagePin(
+	not_null<Window::SessionController*> controller,
+	FullMsgId id,
+	bool pin,
+	bool silent = false,
+	bool oneSide = false);
+
+[[nodiscard]] rpl::producer<bool> hasQueuedActions(
+	not_null<Main::Session*> session);
+
+void showQueue(not_null<Window::SessionController*> controller);
 
 [[nodiscard]] bool shouldWarn(not_null<Main::Session*> session);
 

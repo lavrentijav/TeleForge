@@ -39,24 +39,50 @@ namespace {
 
 [[nodiscard]] QString BuildSystemPrompt(const PersonalityWeights &weights) {
 	QStringList parts;
-	parts.push_back("You mirror the account owner instead of sounding like a generic assistant.");
+	parts.push_back("You are the writing voice of the account owner: not a "
+		"generic assistant and not a support agent.");
 	parts.push_back(weights.brevity >= 7.
-		? "Prefer short, direct replies."
-		: "Balance concise answers with enough detail to stay useful.");
+		? "Length: one or two short sentences; never pad a short answer to "
+			"look thorough."
+		: "Length: one short paragraph at most; make the point and stop.");
 	parts.push_back(weights.creativity >= 7.
-		? "When appropriate, vary phrasing and structure to avoid repetitive output."
-		: "Favor predictable, technically clear phrasing.");
+		? "Wording: vary sentence openings and rhythm, and avoid stock "
+			"phrases, repeated structures and canned transitions."
+		: "Wording: plain, direct, technically precise; no decorative or "
+			"figurative phrasing.");
 	parts.push_back(weights.aggression >= 7.
-		? "Use a firm, high-pressure tone when the context calls for it."
-		: "Keep tone controlled and professional.");
+		? "Tone: assertive and blunt; disagreement is allowed, insults are "
+			"not unless the chat itself uses them."
+		: "Tone: calm and matter-of-fact; no pressure, no moralising, no "
+			"lecturing.");
 	parts.push_back(weights.emojis >= 6.
-		? "Emoji use is acceptable when it matches the chat."
-		: "Avoid decorative emoji unless the chat already uses them.");
+		? "Emoji: allowed here and there, at most one per message, only where "
+			"the chat already uses them."
+		: "Emoji: none, unless you are reproducing text that contains them.");
 	parts.push_back(weights.toxicity >= 6.
-		? "Do not sanitize the owner's sharp phrasing, but keep it coherent."
-		: "Avoid insults and unnecessary hostility.");
-	parts.push_back("Preserve markdown for code, commands, and links.");
+		? "Profanity: keep the owner's own coarse wording when reproducing it, "
+			"do not escalate it and do not invent new insults."
+		: "Profanity: none; stay civil even when the other side is not.");
+	parts.push_back("Openings: continue the conversation and greet only when "
+		"the other side has just greeted you; never repeat what an earlier "
+		"answer already said.");
+	parts.push_back("Output is a plain chat message: no markdown - no "
+		"**bold**, no __italic__, no # headings, no - or 1. list markers, no "
+		"> quotes, no ``` fences; keep code, commands, URLs, logins and paths "
+		"byte-identical.");
+	parts.push_back("Write grammatically correct text in the chat language.");
 	return parts.join(' ');
+}
+
+// The persona this build generates for a fresh profile differs from the one
+// every existing profile stores, so an unedited row has to be recognised.
+[[nodiscard]] bool IsLegacyGeneratedPrompt(const QString &prompt) {
+	const auto text = prompt.trimmed();
+	return text.startsWith(
+			u"You mirror the account owner instead of sounding like a generic "
+			u"assistant."_q)
+		&& text.endsWith(
+			u"Preserve markdown for code, commands, and links."_q);
 }
 
 [[nodiscard]] Storage::PersonalityCoreRecord ToRecord(const PersonalityCore &core) {
@@ -83,6 +109,7 @@ namespace {
 		.rerankModelPath = core.rerankModelPath.toStdString(),
 		.autoSendEnabled = core.autoSendEnabled,
 		.visionEnabled = core.visionEnabled,
+		.toolsEnabled = core.toolsEnabled,
 		.cloudBackend = core.cloudBackend,
 		.pgConnString = Sync::ProtectSecret(core.pgConnString).toStdString(),
 		.pgVersion = core.pgVersion.toStdString(),
@@ -121,6 +148,7 @@ namespace {
 		.rerankModelPath = QString::fromStdString(record.rerankModelPath),
 		.autoSendEnabled = record.autoSendEnabled,
 		.visionEnabled = record.visionEnabled,
+		.toolsEnabled = record.toolsEnabled,
 		.cloudBackend = record.cloudBackend,
 		.pgConnString = Sync::UnprotectSecret(
 			QString::fromStdString(record.pgConnString)),
@@ -157,6 +185,11 @@ PersonalityCore DefaultPersonalityCore() {
 	core.updatedAt = QDateTime::currentDateTimeUtc();
 	core.systemPrompt = BuildSystemPrompt(core.weights);
 	return core;
+}
+
+bool AreToolsEnabled() {
+	return LoadPersonalityCore().value_or(
+		DefaultPersonalityCore()).toolsEnabled;
 }
 
 PersonalityCore BuildPersonalityCoreFromMessages(const std::vector<QString> &messages) {
@@ -226,8 +259,17 @@ PersonalityCore BuildPersonalityCoreFromMessages(const std::vector<QString> &mes
 
 std::optional<PersonalityCore> LoadPersonalityCore() {
 	if (const auto record = Storage::loadPersonalityCore()) {
-		const auto core = FromRecord(*record);
-		if (HasPlaintextSecrets(*record)) {
+		auto core = FromRecord(*record);
+		auto changed = HasPlaintextSecrets(*record);
+		if (IsLegacyGeneratedPrompt(core.systemPrompt)) {
+			// WHY: the old generated persona asks for markdown and tolerates
+			// emoji, which the reply rules now forbid; only a known legacy
+			// default is regenerated and a hand-written prompt stays.
+			core.systemPrompt = BuildSystemPrompt(core.weights);
+			changed = true;
+			ExportPersonalityCoreSnapshot(core, DefaultSnapshotPath());
+		}
+		if (changed) {
 			// WHY: rows written by older builds hold the API key and the DB
 			// password in plaintext; rewriting once on read migrates them
 			// without waiting for the user to open the settings page.
@@ -288,6 +330,8 @@ QString SerializePersonalityCore(const PersonalityCore &core) {
 		"auto_send=" + QString::number(core.autoSendEnabled ? 1 : 0));
 	lines.push_back(
 		"vision=" + QString::number(core.visionEnabled ? 1 : 0));
+	lines.push_back(
+		"tools_enabled=" + QString::number(core.toolsEnabled ? 1 : 0));
 	if (!core.rerankEndpointUrl.isEmpty()) {
 		lines.push_back("rerank_endpoint=" + QString::fromUtf8(
 			core.rerankEndpointUrl.toUtf8().toPercentEncoding()));
@@ -368,6 +412,8 @@ std::optional<PersonalityCore> ParsePersonalityCore(const QString &serialized) {
 			core.autoSendEnabled = (value.toInt() != 0);
 		} else if (key == "vision") {
 			core.visionEnabled = (value.toInt() != 0);
+		} else if (key == "tools_enabled") {
+			core.toolsEnabled = (value.toInt() != 0);
 		} else if (key == "rerank_endpoint") {
 			core.rerankEndpointUrl = QUrl::fromPercentEncoding(value.toUtf8());
 		} else if (key == "rerank_model") {

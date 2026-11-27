@@ -1,0 +1,12 @@
+{
+  "fallback": "en",
+  "strings": {
+    "ArchiveSearchTitle": "Sparkly archive",
+    "ArchiveSearchPlaceholder": "Find a saved message ✨",
+    "ArchiveSearchWorking": "Searching… ✨",
+    "ArchiveSearchEmpty": "Nothing found ♡",
+    "CategoryArchiveSearch": "Sparkly archive",
+    "LocalAvatarSet": "Set a cute avatar",
+    "LocalAvatarReset": "Restore default avatar"
+  }
+}

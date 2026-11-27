@@ -45,6 +45,8 @@ struct ActiveDownload {
 	qint64 total = 0;
 	bool headerChecked = false;
 	bool cancelled = false;
+	bool failed = false;
+	QString failure;
 };
 
 auto g_downloads = std::map<QString, std::shared_ptr<ActiveDownload>>();
@@ -62,7 +64,7 @@ auto g_downloads = std::map<QString, std::shared_ptr<ActiveDownload>>();
 	if (bytes <= 0) {
 		return QStringLiteral("—");
 	} else if (bytes < 1024 * 1024) {
-		return QString::number(bytes / 1024.) + QStringLiteral(" КБ");
+		return QString::number(bytes / 1024., 'f', 1) + QStringLiteral(" КБ");
 	}
 	return QString::number(bytes / (1024. * 1024.), 'f', 1)
 		+ QStringLiteral(" МБ");
@@ -113,18 +115,43 @@ void Finish(
 	});
 }
 
+void Fail(ActiveDownload &download, QString message) {
+	download.failed = true;
+	download.failure = std::move(message);
+	if (download.reply) {
+		download.reply->abort();
+	}
+}
+
 // The .part file is reused across launches, so a resumed request may be
 // answered either with 206 (append at the byte we asked for) or with a plain
 // 200 that restarts the whole body. Detecting that once, on the first header
 // callback, is what keeps a resumed download from concatenating two copies of
 // the model into the same file.
+//
+// Every header callback also validates the answer itself: error and redirect
+// pages must never reach the .part file, and their tiny Content-Length must
+// not become the denominator of the progress percentage.
 void HandleHeaders(const std::shared_ptr<ActiveDownload> &download) {
-	if (download->headerChecked || !download->reply || !download->file) {
+	if (download->failed || !download->reply || !download->file) {
+		return;
+	}
+	const auto status = download->reply->attribute(
+		QNetworkRequest::HttpStatusCodeAttribute).toInt();
+	if (status && status != 200 && status != 206) {
+		Fail(*download, QStringLiteral("Сервер ответил HTTP %1").arg(status));
+		return;
+	}
+	const auto contentType = download->reply->header(
+		QNetworkRequest::ContentTypeHeader).toString();
+	if (contentType.startsWith(QStringLiteral("text/html"), Qt::CaseInsensitive)) {
+		Fail(*download, QStringLiteral("Сервер вернул страницу вместо файла модели"));
+		return;
+	}
+	if (download->headerChecked) {
 		return;
 	}
 	download->headerChecked = true;
-	const auto status = download->reply->attribute(
-		QNetworkRequest::HttpStatusCodeAttribute).toInt();
 	if (download->offset > 0 && status != 206) {
 		download->file->seek(0);
 		download->file->resize(0);
@@ -133,9 +160,20 @@ void HandleHeaders(const std::shared_ptr<ActiveDownload> &download) {
 	}
 	const auto length = download->reply->header(
 		QNetworkRequest::ContentLengthHeader).toLongLong();
-	download->total = (length > 0)
-		? (length + download->offset)
-		: download->entry.approxBytes;
+	if (length <= 0) {
+		download->total = download->entry.approxBytes;
+		return;
+	}
+	const auto expected = length + download->offset;
+	if (download->received > expected) {
+		// The object on the server is smaller than what the .part already
+		// holds: restart instead of showing a nonsense percentage.
+		download->file->seek(0);
+		download->file->resize(0);
+		download->offset = 0;
+		download->received = 0;
+	}
+	download->total = expected;
 }
 
 } // namespace
@@ -294,7 +332,7 @@ void StartModelDownload(
 	});
 	QObject::connect(reply, &QNetworkReply::readyRead, reply, [=] {
 		HandleHeaders(download);
-		if (download->cancelled || !download->file) {
+		if (download->cancelled || download->failed || !download->file) {
 			return;
 		}
 		const auto chunk = reply->readAll();
@@ -319,14 +357,29 @@ void StartModelDownload(
 			Finish(download, false, QStringLiteral("Загрузка отменена"));
 			return;
 		}
+		if (download->failed) {
+			Finish(download, false, download->failure);
+			return;
+		}
 		if (reply->error() != QNetworkReply::NoError) {
 			Finish(download, false, reply->errorString());
 			return;
 		}
 		HandleHeaders(download);
+		if (download->failed) {
+			Finish(download, false, download->failure);
+			return;
+		}
 		if (download->file) {
 			download->file->write(reply->readAll());
 			download->file->flush();
+		}
+		if (download->total > 0 && download->received != download->total) {
+			Finish(
+				download,
+				false,
+				QStringLiteral("Загрузка неполная, продолжите позже"));
+			return;
 		}
 		Finish(download, true, QString());
 	});
@@ -371,9 +424,11 @@ void ShowModelDownloadBox(ModelCatalogEntry entry) {
 				}
 				return;
 			}
-			const auto percent = (state.total > 0)
-				? QString::number(state.received * 100 / state.total)
-					+ QStringLiteral("% · ")
+			const auto percentValue = (state.total > 0 && state.received <= state.total)
+				? (state.received * 100 / state.total)
+				: 0;
+			const auto percent = (state.total > 0 && state.received <= state.total)
+				? QString::number(percentValue) + QStringLiteral("% · ")
 				: QString();
 			text->force_assign(percent
 				+ HumanSize(state.received)

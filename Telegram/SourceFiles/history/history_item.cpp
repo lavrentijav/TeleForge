@@ -90,6 +90,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "tfc/features/ghost/tf_ghost_scheduled.h"
+#include "tfc/ui/ghost_online_warn.h"
 #include "tfc/tf_settings.h"
 #include "tfc/features/message_shot/message_shot.h"
 #include "tfc/utils/telegram_helpers.h"
@@ -3899,6 +3900,15 @@ void HistoryItem::toggleReaction(
 		HistoryReactionSource source) {
 	Expects(!reaction.paid());
 
+	const auto session = &_history->session();
+	if (Ayu::GhostOnlineWarn::shouldWarn(session)) {
+		if (const auto controller = session->tryResolveWindow(_history->peer)) {
+			Ayu::GhostOnlineWarn::confirmReaction(
+				controller, fullId(), reaction,
+				source == HistoryReactionSource::Selector);
+		}
+		return;
+	}
 	const auto addToRecent = (source == HistoryReactionSource::Selector);
 	if (_reactions
 		&& ranges::contains(_reactions->chosen(), reaction)) {

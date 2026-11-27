@@ -215,7 +215,10 @@ void ScheduledMessages::sendNowSimpleMessage(
 	Expects(local->isSending());
 	Expects(local->isScheduled());
 
+	LOG(("OutgoingDiag: scheduled shortSent local=%1 message=%2"
+		).arg(local->id.bare).arg(update.vid().v));
 	if (HasScheduledDate(local)) {
+		LOG(("OutgoingDiag: scheduled shortSent history rejected: future scheduled date"));
 		LOG(("Error: trying to put to history a new local message, "
 			"that has scheduled date."));
 		return;
@@ -308,12 +311,18 @@ void ScheduledMessages::apply(const MTPDupdateNewScheduledMessage &update) {
 	const auto &message = update.vmessage();
 	const auto peer = PeerFromMessage(message);
 	if (!peer) {
+		LOG(("OutgoingDiag: scheduled update message=%1 rejected: no peer"
+			).arg(IdFromMessage(message).bare));
 		return;
 	}
 	const auto history = _session->data().historyLoaded(peer);
 	if (!history) {
+		LOG(("OutgoingDiag: scheduled update message=%1 rejected: history not loaded"
+			).arg(IdFromMessage(message).bare));
 		return;
 	}
+	LOG(("OutgoingDiag: scheduled update message=%1 accepted"
+		).arg(IdFromMessage(message).bare));
 	auto &list = _data[history];
 	append(history, list, message);
 	sort(list);
@@ -405,6 +414,9 @@ void ScheduledMessages::apply(
 	Assert(i != end(_data));
 	auto &list = i->second;
 	const auto j = list.itemById.find(id);
+	LOG(("OutgoingDiag: scheduled messageID random=%1 local=%2 message=%3 duplicate=%4 valid=%5"
+		).arg(qint64(update.vrandom_id().v)).arg(local->id.bare).arg(id
+		).arg(j != end(list.itemById)).arg(IsServerMsgId(id)));
 	if (j != end(list.itemById) || !IsServerMsgId(id)) {
 		_session->data().destroyMessageWithCacheCleanup(local);
 	} else {

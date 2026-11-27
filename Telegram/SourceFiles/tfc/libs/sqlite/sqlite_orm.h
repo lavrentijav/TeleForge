@@ -13527,9 +13527,12 @@ namespace sqlite_orm {
         }
 
         inline void perform_void_exec(sqlite3* db, const std::string& query) {
+            if (!db) {
+                throw std::system_error{sqlite_errc(SQLITE_MISUSE), "SQLite exec: null connection"};
+            }
             int rc = sqlite3_exec(db, query.c_str(), nullptr, nullptr, nullptr);
             if (rc != SQLITE_OK) {
-                throw_translated_sqlite_error(db);
+                throw std::system_error{sqlite_errc(rc), sqlite3_errmsg(db)};
             }
         }
 
@@ -13734,6 +13737,7 @@ namespace sqlite_orm {
 
 #include "sqlite3.h"
 #include <atomic>
+#include <mutex>
 #include <string>  //  std::string
 
 // #include "error_code.h"
@@ -13747,20 +13751,27 @@ namespace sqlite_orm {
             connection_holder(std::string filename_) : filename(std::move(filename_)) {}
 
             void retain() {
-                if (1 == ++this->_retain_count) {
-                    auto rc = sqlite3_open(this->filename.c_str(), &this->db);
+                std::lock_guard<std::mutex> lock(this->lifetime_mutex);
+                if (!this->db) {
+                    sqlite3* opened = nullptr;
+                    const auto rc = sqlite3_open(this->filename.c_str(), &opened);
                     if (rc != SQLITE_OK) {
-                        throw_translated_sqlite_error(db);
+                        sqlite3_close(opened);
+                        throw_translated_sqlite_error(rc);
                     }
+                    this->db = opened;
                 }
+                ++this->_retain_count;
             }
 
             void release() {
+                std::lock_guard<std::mutex> lock(this->lifetime_mutex);
                 if (0 == --this->_retain_count) {
-                    auto rc = sqlite3_close(this->db);
+                    const auto rc = sqlite3_close(this->db);
                     if (rc != SQLITE_OK) {
-                        throw_translated_sqlite_error(db);
+                        throw_translated_sqlite_error(rc);
                     }
+                    this->db = nullptr;
                 }
             }
 
@@ -13777,6 +13788,7 @@ namespace sqlite_orm {
           protected:
             sqlite3* db = nullptr;
             std::atomic_int _retain_count{};
+            std::mutex lifetime_mutex;
         };
 
         struct connection_ref {
@@ -18168,11 +18180,16 @@ namespace sqlite_orm {
 
             void begin_transaction_internal(const std::string& query) {
                 this->connection->retain();
-                if (1 == this->connection->retain_count()) {
-                    this->on_open_internal(this->connection->get());
+                try {
+                    if (1 == this->connection->retain_count()) {
+                        this->on_open_internal(this->connection->get());
+                    }
+                    sqlite3* db = this->connection->get();
+                    perform_void_exec(db, query);
+                } catch (...) {
+                    this->connection->release();
+                    throw;
                 }
-                sqlite3* db = this->connection->get();
-                perform_void_exec(db, query);
             }
 
             connection_ref get_connection() {

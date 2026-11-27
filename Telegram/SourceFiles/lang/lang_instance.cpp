@@ -731,6 +731,16 @@ QString Instance::getNonDefaultValue(const QByteArray &key) const {
 void Instance::applyValue(const QByteArray &key, const QByteArray &value) {
 	_nonDefaultValues[key] = value;
 	ParseKeyValue(key, value, [&](ushort key, QString &&value) {
+		// WHY: the generated key table in lang_auto.cpp is compiled in another
+		// unit, so a build that links objects from different generations can
+		// hand over a key index that these vectors do not cover.
+		const auto valuesCount = _derived
+			? int(_derived->_values.size())
+			: int(_values.size());
+		if (key >= valuesCount || key >= _nonDefaultSet.size()) {
+			LOG(("Lang Error: Key index %1 is out of range.").arg(key));
+			return;
+		}
 		_nonDefaultSet[key] = 1;
 		if (!_derived) {
 			_values[key] = std::move(value);
@@ -763,7 +773,7 @@ void Instance::resetValue(const QByteArray &key) {
 	_nonDefaultValues.erase(key);
 
 	const auto keyIndex = GetKeyIndex(QLatin1String(key));
-	if (keyIndex != kKeysCount) {
+	if (keyIndex != kKeysCount && keyIndex < _nonDefaultSet.size()) {
 		_nonDefaultSet[keyIndex] = 0;
 		if (!_derived) {
 			const auto base = _base

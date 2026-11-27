@@ -17,6 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_unread_things.h"
 #include "api/api_transcribes.h"
 #include "tfc/features/spy/online_tracker.h"
+#include "tfc/features/spy/exact_presence.h"
 #include "main/main_session.h"
 #include "main/main_account.h"
 #include "main/main_app_config.h"
@@ -312,6 +313,16 @@ void Updates::feedUpdateVector(
 		const MTPVector<MTPUpdate> &updates,
 		SkipUpdatePolicy policy) {
 	auto list = updates.v;
+	const auto traceOutgoing = ranges::contains(
+		list,
+		mtpc_updateMessageID,
+		[](const MTPUpdate &update) { return update.type(); });
+	if (traceOutgoing) {
+		for (auto i = 0; i != int(list.size()); ++i) {
+			LOG(("OutgoingDiag: vector input index=%1 type=%2 policy=%3"
+				).arg(i).arg(uint32(list[i].type())).arg(int(policy)));
+		}
+	}
 	const auto hasGroupCallParticipantUpdates = ranges::contains(
 		list,
 		true,
@@ -343,6 +354,9 @@ void Updates::feedUpdateVector(
 				&& type != mtpc_updateGroupCallParticipants
 				&& type != mtpc_updateGroupCallChainBlocks)) {
 			continue;
+		}
+		if (traceOutgoing) {
+			LOG(("OutgoingDiag: vector feed type=%1").arg(uint32(type)));
 		}
 		feedUpdate(entry);
 	}
@@ -927,6 +941,9 @@ void Updates::applyConvertToScheduledOnSend(
 			for (const auto &updateId : other.v) {
 				updateId.match([&](const MTPDupdateMessageID &dataId) {
 					if (dataId.vid().v == id) {
+						LOG(("OutgoingDiag: convert scheduled random=%1 message=%2 precheck=%3"
+							).arg(qint64(dataId.vrandom_id().v)).arg(id.bare
+							).arg(skipScheduledCheck));
 						const auto &owner = session().data();
 						if (skipScheduledCheck) {
 							const auto peerId = PeerFromMessage(message);
@@ -1043,7 +1060,7 @@ void Updates::updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline) {
 		_lastWasOnline = isOnline;
 		_lastSetOnline = ms;
 		if (!Core::Quitting()) {
-			TeleForge::Presence::sendStatus(_session, !isOnline);
+			_onlineRequest = TeleForge::Presence::sendStatus(_session, !isOnline);
 		} else if (TeleForge::Presence::maySendStatus(_session, !isOnline)) {
 			_onlineRequest = api().request(MTPaccount_UpdateStatus(
 				MTP_bool(!isOnline)
@@ -1520,15 +1537,27 @@ void Updates::applyUpdates(
 		const MTPUpdates &updates,
 		uint64 sentMessageRandomId) {
 	const auto randomId = sentMessageRandomId;
+	if (randomId) {
+		LOG(("OutgoingDiag: response type=%1 random=%2"
+			).arg(uint32(updates.type())).arg(qint64(randomId)));
+	}
 
 	switch (updates.type()) {
 	case mtpc_updates: {
 		const auto &d = updates.c_updates();
 		if (d.vseq().v) {
 			if (d.vseq().v <= _updatesSeq) {
+				if (randomId) {
+					LOG(("OutgoingDiag: response random=%1 skipped: old sequence"
+						).arg(qint64(randomId)));
+				}
 				return;
 			}
 			if (d.vseq().v > _updatesSeq + 1) {
+				if (randomId) {
+					LOG(("OutgoingDiag: response random=%1 deferred: sequence gap"
+						).arg(qint64(randomId)));
+				}
 				_bySeqUpdates.emplace(d.vseq().v, updates);
 				_bySeqTimer.callOnce(PtsWaiter::kWaitForSkippedTimeout);
 				return;
@@ -1546,9 +1575,17 @@ void Updates::applyUpdates(
 		const auto &d = updates.c_updatesCombined();
 		if (d.vseq_start().v) {
 			if (d.vseq_start().v <= _updatesSeq) {
+				if (randomId) {
+					LOG(("OutgoingDiag: combined response random=%1 skipped: old sequence"
+						).arg(qint64(randomId)));
+				}
 				return;
 			}
 			if (d.vseq_start().v > _updatesSeq + 1) {
+				if (randomId) {
+					LOG(("OutgoingDiag: combined response random=%1 deferred: sequence gap"
+						).arg(qint64(randomId)));
+				}
 				_bySeqUpdates.emplace(d.vseq_start().v, updates);
 				_bySeqTimer.callOnce(PtsWaiter::kWaitForSkippedTimeout);
 				return;
@@ -1601,6 +1638,8 @@ void Updates::applyUpdates(
 
 	case mtpc_updateShortSentMessage: {
 		const auto &d = updates.c_updateShortSentMessage();
+		LOG(("OutgoingDiag: shortSent random=%1 message=%2"
+			).arg(qint64(randomId)).arg(d.vid().v));
 		if (!IsServerMsgId(d.vid().v)) {
 			LOG(("API Error: Bad msgId got from server: %1").arg(d.vid().v));
 		} else if (randomId) {
@@ -1688,11 +1727,16 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	case mtpc_updateMessageID: {
 		const auto &d = update.c_updateMessageID();
 		const auto randomId = d.vrandom_id().v;
+		LOG(("OutgoingDiag: messageID random=%1 message=%2"
+			).arg(qint64(randomId)).arg(d.vid().v));
 		if (const auto id = session().data().messageIdByRandomId(randomId)) {
 			const auto newId = d.vid().v;
 			const auto &owner = session().data();
 			auto &drafts = session().wallet().transferMessages();
 			if (const auto local = owner.message(id)) {
+				LOG(("OutgoingDiag: messageID local=%1 scheduled=%2 shortcut=%3"
+					).arg(local->id.bare).arg(local->isScheduled()
+					).arg(local->isBusinessShortcut()));
 				if (local->isScheduled()) {
 					session().scheduledMessages().apply(d, local);
 				} else if (local->isBusinessShortcut()) {
@@ -1723,6 +1767,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 						id.peer,
 						newId);
 					if (existing && !local->mainView()) {
+						LOG(("OutgoingDiag: messageID discard local: existing server item and no main view"));
 						const auto history = local->history();
 						local->destroy();
 						history->requestChatListMessage();
@@ -1745,10 +1790,12 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 					}
 				}
 			} else {
+				LOG(("OutgoingDiag: messageID local item missing"));
 				owner.histories().checkTopicCreated(id, newId);
 			}
 			session().data().unregisterMessageRandomId(randomId);
 		} else {
+			LOG(("OutgoingDiag: messageID random mapping missing"));
 			Core::App().calls().handleUpdate(&session(), update);
 		}
 		session().data().unregisterMessageSentData(randomId);
@@ -2126,6 +2173,10 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 	case mtpc_updateUserStatus: {
 		const auto &d = update.c_updateUserStatus();
+		TeleForge::Spy::RecordExactPresence(
+			session().userId().bare,
+			UserId(d.vuser_id()).bare,
+			d.vstatus());
 		if (const auto user = session().data().userLoaded(d.vuser_id())) {
 			const auto now = LastseenFromMTP(d.vstatus(), user->lastseen());
 			if (user->updateLastseen(TeleForge::Spy::applyLastseen(user, now))) {

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "base/basic_types.h"
+#include "mtproto/core_types.h"
 
 namespace Main {
 class Session;
@@ -13,6 +14,6 @@ namespace TeleForge::Presence {
 	not_null<Main::Session*> session,
 	bool offline);
 
-void sendStatus(not_null<Main::Session*> session, bool offline);
+mtpRequestId sendStatus(not_null<Main::Session*> session, bool offline);
 
 } // namespace TeleForge::Presence

@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "main/main_session.h"
 #include "ui/boxes/confirm_box.h"
+#include "window/window_session_controller.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/labels.h"
 #include "styles/style_boxes.h"
@@ -64,6 +65,7 @@ void PinMessageBox(
 
 	const auto peer = item->history()->peer;
 	const auto msgId = item->id;
+	const auto fullId = item->fullId();
 	const auto topicRootId = item->topic() ? item->topicRootId() : MsgId();
 	const auto monoforumPeerId = item->history()->peer->amMonoforumAdmin()
 		? item->sublistPeerId()
@@ -116,6 +118,16 @@ void PinMessageBox(
 		}
 		if (state->pinForPeer && !state->pinForPeer->checked()) {
 			flags |= MTPmessages_UpdatePinnedMessage::Flag::f_pm_oneside;
+		}
+		if (const auto session = &peer->session();
+			Ayu::GhostOnlineWarn::shouldWarn(session)) {
+			if (const auto controller = session->tryResolveWindow(peer)) {
+				Ayu::GhostOnlineWarn::confirmMessagePin(controller, fullId, true,
+					flags & MTPmessages_UpdatePinnedMessage::Flag::f_silent,
+					flags & MTPmessages_UpdatePinnedMessage::Flag::f_pm_oneside);
+				box->closeBox();
+			}
+			return;
 		}
 		state->requestId = api->request(MTPmessages_UpdatePinnedMessage(
 			MTP_flags(flags),

@@ -61,6 +61,16 @@ private:
 
 	[[nodiscard]] QString chatCompletionsUrl() const;
 
+	// The only place that builds the chat body: both entry points go through
+	// it, so the tools off-switch and the no-tools retry cannot be bypassed.
+	void postChatMessage(
+		const QJsonArray &messages,
+		const QJsonArray &tools,
+		RawSuccessCallback onSuccess,
+		ErrorCallback onError,
+		const LmStudioRequestOptions &options,
+		bool toolsFallbackAllowed);
+
 	QString _baseUrl = QStringLiteral("http://127.0.0.1:1234");
 	QString _apiKey;
 	bool _nativeChat = false;

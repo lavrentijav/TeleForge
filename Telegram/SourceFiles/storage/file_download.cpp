@@ -231,7 +231,9 @@ void FileLoader::localLoaded(
 	constexpr auto kPrefix = 8;
 	if (partial	&& result.data.size() < _loadSize + kPrefix) {
 		_localStatus = LocalStatus::NotFound;
-		if (checkForOpen()) {
+		if (_fromCloud == LoadFromLocalOnly) {
+			cancel();
+		} else if (checkForOpen()) {
 			startLoadingWithPartial(result.data);
 		}
 		return;

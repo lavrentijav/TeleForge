@@ -25,6 +25,8 @@
 #include "base/random.h"
 #include "base/unixtime.h"
 #include "core/mime_type.h"
+#include "core/file_utilities.h"
+#include "tfc/ui/tf_userpic.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
 #include "data/data_forum_topic.h"
@@ -411,6 +413,31 @@ void AddTeleForgePeerSubmenu(
 		.handler = nullptr,
 		.icon = &st::menuIconBot,
 		.fillSubmenu = [=](not_null<Ui::PopupMenu*> menu) {
+			const auto peerId = peerData->id;
+			const auto weak = base::make_weak(controller.get());
+			menu->addAction(tr::tf_LocalAvatarSet(tr::now), [=] {
+				if (!weak) return;
+				FileDialog::GetOpenPath(controller->content().get(),
+					tr::lng_choose_image(tr::now), FileDialog::ImagesFilter(),
+					[=](const FileDialog::OpenResult &result) {
+						if (!weak || result.paths.isEmpty()) return;
+						if (const auto peer = controller->session().data().peerLoaded(peerId)) {
+							if (!TfUserpic::SetLocalAvatar(peer, result.paths.front())) {
+								controller->showToast(tr::tf_LocalAvatarFailed(tr::now));
+							}
+						}
+					});
+			});
+			if (TfUserpic::HasLocalAvatar(peerData)) {
+				menu->addAction(tr::tf_LocalAvatarReset(tr::now), [=] {
+					if (!weak) return;
+					if (const auto peer = controller->session().data().peerLoaded(peerId)) {
+						if (!TfUserpic::SetLocalAvatar(peer, {})) {
+							controller->showToast(tr::tf_LocalAvatarFailed(tr::now));
+						}
+					}
+				});
+			}
 			using Record = TeleForge::Storage::PerChatSettingsRecord;
 			const auto save = [=](Record record) {
 				record.peerId = peerStorageId;
@@ -437,17 +464,6 @@ void AddTeleForgePeerSubmenu(
 				[](Record &r, bool v) { r.memoryReadEnabled = v; });
 			item(tr::tf_ContextWriteMemory(tr::now), snapshot.memoryWriteEnabled,
 				[](Record &r, bool v) { r.memoryWriteEnabled = v; });
-			if (userId) {
-				const auto spyOn = TeleForge::Spy::isSpyTargetEnabled(userId);
-				menu->addAction(spyOn
-					? (tr::tf_ContextTrackOnline(tr::now) + u"  ✓"_q)
-					: tr::tf_ContextTrackOnline(tr::now), [=] {
-					TeleForge::Spy::setSpyTargetEnabled(userId, !spyOn);
-					controller->showToast(!spyOn
-						? tr::tf_ContextTrackOnlineOn(tr::now)
-						: tr::tf_ContextTrackOnlineOff(tr::now));
-				});
-			}
 		},
 	});
 }

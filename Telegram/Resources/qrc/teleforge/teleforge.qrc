@@ -2,6 +2,10 @@
     <qresource prefix="/gui">
         <file alias="art/teleforge/default/app.svg">../../art/teleforge/default/app.svg</file>
         <file alias="icons/teleforge/nocover.svg">../../icons/tf/nocover.svg</file>
+        <file alias="icons/teleforge/ghost_background.svg">../../icons/tf/ghost_background.svg</file>
+        <file alias="icons/teleforge/tray_hammer.svg">../../icons/tf/tray_hammer.svg</file>
+        <file alias="icons/teleforge/tray_hammer_mute.svg">../../icons/tf/tray_hammer_mute.svg</file>
+        <file alias="icons/teleforge/tray_hammer_attention.svg">../../icons/tf/tray_hammer_attention.svg</file>
         <file alias="icons/teleforge/donates/boosty.svg">../../icons/tf/donates/boosty.svg</file>
         <file alias="icons/teleforge/donates/ton.svg">../../icons/tf/donates/ton.svg</file>
         <file alias="icons/teleforge/donates/bitcoin.svg">../../icons/tf/donates/bitcoin.svg</file>

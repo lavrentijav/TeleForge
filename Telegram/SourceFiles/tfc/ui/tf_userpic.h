@@ -13,7 +13,14 @@
 
 namespace Media::Streaming { struct FrameRequest; }
 
+class PeerData;
+
 namespace TfUserpic {
+
+[[nodiscard]] bool HasLocalAvatar(not_null<const PeerData*> peer);
+[[nodiscard]] bool SetLocalAvatar(not_null<PeerData*> peer, const QString &file);
+[[nodiscard]] bool PaintLocalAvatar(not_null<const PeerData*> peer, QPainter &p,
+	QPoint position, int size, Ui::PeerUserpicShape shape);
 
 [[nodiscard]] bool ShouldOverrideShape(Ui::PeerUserpicShape shape);
 [[nodiscard]] int ComputeRadius(int pixelSize);

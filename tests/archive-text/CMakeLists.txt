@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.16)
+project(archive_text_test LANGUAGES CXX)
+enable_testing()
+add_executable(archive_text_test main.cpp
+    ../../Telegram/SourceFiles/tfc/features/archive/archive_text_normalize.cpp)
+target_include_directories(archive_text_test PRIVATE ../../Telegram/SourceFiles)
+target_compile_features(archive_text_test PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(archive_text_test PRIVATE /utf-8)
+endif()
+add_test(NAME archive_text COMMAND archive_text_test)

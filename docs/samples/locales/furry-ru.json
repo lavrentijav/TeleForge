@@ -1,0 +1,12 @@
+{
+  "fallback": "ru",
+  "strings": {
+    "ArchiveSearchTitle": "Архив стаи",
+    "ArchiveSearchPlaceholder": "Найти след в сохранённых сообщениях",
+    "ArchiveSearchWorking": "Ищем по следу…",
+    "ArchiveSearchEmpty": "Следов не нашлось.",
+    "CategoryArchiveSearch": "Архив стаи",
+    "LocalAvatarSet": "Поставить аватар зверька",
+    "LocalAvatarReset": "Вернуть обычный аватар"
+  }
+}

@@ -4151,11 +4151,11 @@ void ToggleMessagePinned(
 		return;
 	}
 	const auto controller = navigation->parentController();
-	if (const auto strong = controller.get()) {
-		Ayu::GhostOnlineWarn::warnController(
-			strong,
-			pin ? Ayu::GhostOnlineWarn::Action::PinMessage
-				: Ayu::GhostOnlineWarn::Action::UnpinMessage);
+	if (!pin && Ayu::GhostOnlineWarn::shouldWarn(&navigation->session())) {
+		if (const auto strong = controller.get()) {
+			Ayu::GhostOnlineWarn::confirmMessagePin(strong, itemId, false);
+		}
+		return;
 	}
 	if (pin) {
 		navigation->parentController()->show(

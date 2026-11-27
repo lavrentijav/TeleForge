@@ -3,6 +3,7 @@
 #include "tfc/features/teleforge/teleforge_core.h"
 #include "data/data_user.h"
 #include "main/main_session.h"
+#include "base/weak_ptr.h"
 
 #include <QtCore/QByteArray>
 #include <QtCore/QCryptographicHash>
@@ -28,6 +29,20 @@
 #include <QtCore/QByteArrayList>
 #include <QtCore/QStringList>
 
+#include "tfc/features/archive/archive_module.h"
+#include "tfc/features/sync/teleforge_archive_pg.h"
+#include "tfc/features/sync/teleforge_archive_recovery_sqlite.h"
+#include "settings.h"
+#include "tfc/features/sync/teleforge_sync.h"
+#include <memory>
+#include <mutex>
+#include "tfc/features/sync/teleforge_cloud_drain.h"
+#include "tfc/features/sync/teleforge_journal_cloud_bridge.h"
+#include "tfc/features/teleforge/teleforge_storage.h"
+#include <QtCore/QFileInfo>
+#include <QtCore/QLockFile>
+#include <QtCore/QDir>
+#include <QtCore/QTemporaryDir>
 #include <libpq-fe.h>
 
 #endif // TELEFORGE_WITH_POSTGRES
@@ -87,7 +102,32 @@ constexpr auto kSchemaSql =
 	"CREATE INDEX IF NOT EXISTS idx_tf_evt_type ON teleforge_events(tenant_id, event_type);"
 	"CREATE INDEX IF NOT EXISTS idx_tf_evt_chat ON teleforge_events(tenant_id, chat_id_h);"
 	"CREATE INDEX IF NOT EXISTS idx_tf_evt_msgid ON teleforge_events(tenant_id, message_id_h);"
-	"CREATE INDEX IF NOT EXISTS idx_tf_evt_created ON teleforge_events(tenant_id, created_at);";
+	"CREATE INDEX IF NOT EXISTS idx_tf_evt_created ON teleforge_events(tenant_id, created_at);"
+	// Monotonic update counter shared by every replicated table. The sequence
+	// lives on the server, so two devices writing at the same time never get
+	// the same number; a peer only has to remember the last one it applied.
+	"CREATE SEQUENCE IF NOT EXISTS teleforge_seq;"
+	"ALTER TABLE teleforge_messages ADD COLUMN IF NOT EXISTS seq BIGINT;"
+	"ALTER TABLE teleforge_events ADD COLUMN IF NOT EXISTS seq BIGINT;"
+	"ALTER TABLE teleforge_messages ALTER COLUMN seq SET DEFAULT nextval('teleforge_seq');"
+	"ALTER TABLE teleforge_events ALTER COLUMN seq SET DEFAULT nextval('teleforge_seq');"
+	"CREATE INDEX IF NOT EXISTS idx_tf_msg_seq ON teleforge_messages(tenant_id, seq);"
+	"CREATE INDEX IF NOT EXISTS idx_tf_evt_seq ON teleforge_events(tenant_id, seq);"
+	// One-time backfill for rows created before the counter existed. Repeated
+	// calls are cheap: nothing matches once every row has a number.
+	"UPDATE teleforge_messages SET seq = nextval('teleforge_seq') WHERE seq IS NULL;"
+	"UPDATE teleforge_events SET seq = nextval('teleforge_seq') WHERE seq IS NULL;"
+	// Notify peers about every write. The payload carries the monotonic value,
+	// so a listener only needs "tenant:seq" to decide whether it is behind.
+	"CREATE OR REPLACE FUNCTION teleforge_notify() RETURNS trigger AS $$"
+	" BEGIN PERFORM pg_notify('tf_sync', NEW.tenant_id || ':' || NEW.seq);"
+	" RETURN NEW; END; $$ LANGUAGE plpgsql;"
+	"DROP TRIGGER IF EXISTS tf_msg_notify ON teleforge_messages;"
+	"CREATE TRIGGER tf_msg_notify AFTER INSERT OR UPDATE OF seq"
+	" ON teleforge_messages FOR EACH ROW EXECUTE FUNCTION teleforge_notify();"
+	"DROP TRIGGER IF EXISTS tf_evt_notify ON teleforge_events;"
+	"CREATE TRIGGER tf_evt_notify AFTER INSERT OR UPDATE OF seq"
+	" ON teleforge_events FOR EACH ROW EXECUTE FUNCTION teleforge_notify();";
 
 // Freshness fingerprint: one tiny row per tenant so a peer can tell whether it
 // is behind without pulling the whole dataset. Refreshed by every upload.
@@ -133,7 +173,10 @@ constexpr auto kCreateEmbeddingsTableSql =
 	"updated_at BIGINT,"
 	"PRIMARY KEY (tenant_id, memory_id_h));"
 	"CREATE INDEX IF NOT EXISTS idx_tf_emb_scope ON teleforge_embeddings(tenant_id, scope_type);"
-	"CREATE INDEX IF NOT EXISTS idx_tf_emb_chat ON teleforge_embeddings(tenant_id, chat_id_h);";
+	"CREATE INDEX IF NOT EXISTS idx_tf_emb_chat ON teleforge_embeddings(tenant_id, chat_id_h);"
+	"ALTER TABLE teleforge_embeddings ADD COLUMN IF NOT EXISTS seq BIGINT;"
+	"ALTER TABLE teleforge_embeddings ALTER COLUMN seq SET DEFAULT nextval('teleforge_seq');"
+	"CREATE INDEX IF NOT EXISTS idx_tf_emb_seq ON teleforge_embeddings(tenant_id, seq);";
 
 // Rows per multi-row INSERT batch: one round-trip per batch, not per row.
 constexpr auto kUploadBatch = 100;
@@ -147,7 +190,8 @@ constexpr auto kUploadBatch = 100;
 
 constexpr auto kSelectMessagesSql =
 	"SELECT content_hash,deleted,edited,payload"
-	" FROM teleforge_messages WHERE tenant_id=$1";
+	" FROM teleforge_messages WHERE tenant_id=$1 AND COALESCE(seq,0) > $2"
+	" ORDER BY seq";
 
 constexpr auto kEmbeddingUpsertSql =
 	"INSERT INTO teleforge_embeddings (tenant_id,memory_id_h,model_id,dims,"
@@ -158,7 +202,7 @@ constexpr auto kEmbeddingUpsertSql =
 	" embedding=EXCLUDED.embedding, scope_type=EXCLUDED.scope_type,"
 	" chat_id_h=EXCLUDED.chat_id_h, user_id_h=EXCLUDED.user_id_h,"
 	" title_enc=EXCLUDED.title_enc, summary_enc=EXCLUDED.summary_enc,"
-	" updated_at=EXCLUDED.updated_at";
+	" updated_at=EXCLUDED.updated_at, seq=nextval('teleforge_seq')";
 
 // PostgreSQL array literal, e.g. {0.12,-0.34,...}
 [[nodiscard]] QByteArray VectorToPgArray(const std::vector<float> &v) {
@@ -202,6 +246,60 @@ constexpr auto kEmbeddingUpsertSql =
 		return nullptr;
 	}
 	return conn;
+}
+
+[[nodiscard]] QString MissingArchiveKey() {
+	return u"PostgreSQL mutation archive requires this account's archive passphrase key."_q;
+}
+
+struct JournalUpload {
+	QString path, tenant, destination;
+	std::uint64_t account;
+	QByteArray key;
+};
+
+JournalUpload JournalUploadFor(not_null<Main::Session*> session,
+		const QString &connection, const QByteArray &key) {
+	const auto tenant = PgTenantId(session);
+	return { QFileInfo(Storage::databasePath()).absoluteFilePath(), tenant,
+		UploadScope({}, connection, tenant.toUtf8()),
+		std::uint64_t(session->userId().bare & PeerId::kChatTypeMask), key };
+}
+
+// Both archive jobs borrow their existing PostgreSQL connection. Failures
+// propagate to the caller; there is no alternate destination.
+std::unique_ptr<Cloud::ArchiveConnector> MakeArchiveConnector(PGconn *conn) {
+	return std::make_unique<Cloud::ArchivePg>(conn);
+}
+
+bool UploadJournal(PGconn *conn, const JournalUpload &job, QString &error, bool &more) {
+	if (job.key.size() != 32) {
+		error = MissingArchiveKey();
+		return false;
+	}
+	const auto base = job.path + u".archive-"_q + job.tenant;
+	QLockFile lock(base + u".lock"_q);
+	lock.setStaleLockTime(0);
+	if (!lock.tryLock(0)) {
+		error = u"Could not lock the local mutation archive (busy or inaccessible)."_q;
+		return false;
+	}
+	auto config = Archive::Config();
+	config.journalPath = job.path.toUtf8().toStdString();
+	config.tenant = job.tenant.toStdString();
+	config.accountId = job.account;
+	config.key.assign(job.key.constData(), std::size_t(job.key.size()));
+	config.destination = job.destination.toStdString();
+	auto module = Archive::Module(std::move(config), [conn] {
+		return MakeArchiveConnector(conn);
+	});
+	const auto result = module.upload(Cloud::CloudDrain::kMaxBatch);
+	more = result.more;
+	if (!result.ok) {
+		error = u"PostgreSQL mutation archive: "_q + QString::fromUtf8(result.error.c_str());
+		return false;
+	}
+	return true;
 }
 
 [[nodiscard]] bool EnsureSchema(PGconn *conn, QString &error) {
@@ -294,7 +392,6 @@ constexpr auto kEmbeddingUpsertSql =
 	if (rows.empty()) {
 		return true;
 	}
-	PQclear(PQexec(conn, "BEGIN"));
 	const auto tenant = PgQuote(tenantId.toUtf8());
 	const auto now = QByteArray::number(QDateTime::currentSecsSinceEpoch());
 	const auto fail = [&] {
@@ -310,6 +407,9 @@ constexpr auto kEmbeddingUpsertSql =
 		}
 		return ok;
 	};
+	if (!exec("BEGIN")) {
+		return fail();
+	}
 	auto seen = std::unordered_set<std::string>();
 	for (auto start = std::size_t(0); start < rows.size(); start += kUploadBatch) {
 		const auto stop = std::min(start + std::size_t(kUploadBatch), rows.size());
@@ -333,9 +433,13 @@ constexpr auto kEmbeddingUpsertSql =
 				+ acc + "," + mid + "," + del + "," + edt + "," + date + ","
 				+ editDate + "," + payload + "," + now + ")");
 			const auto addEvt = [&](const char *type) {
+				// No payload here: it is byte-identical to the message row with
+				// the same content_hash, and nothing ever reads the event copy.
+				// Writing it stored the encrypted bundle two or three times per
+				// message (created / deleted / edited).
 				evtValues.push_back("(" + tenant + "," + ch + ",'"
 					+ QByteArray(type) + "'," + chat + "," + acc + "," + mid
-					+ "," + payload + "," + now + ")");
+					+ "," + now + ")");
 			};
 			addEvt("created");
 			if (row.deleted) {
@@ -355,7 +459,8 @@ constexpr auto kEmbeddingUpsertSql =
 				" deleted = teleforge_messages.deleted OR EXCLUDED.deleted,"
 				" edited = teleforge_messages.edited OR EXCLUDED.edited,"
 				" edit_date = EXCLUDED.edit_date, payload = EXCLUDED.payload,"
-				" updated_at = EXCLUDED.updated_at";
+				" updated_at = EXCLUDED.updated_at,"
+				" seq = nextval('teleforge_seq')";
 			if (!exec(sql)) {
 				return fail();
 			}
@@ -363,7 +468,7 @@ constexpr auto kEmbeddingUpsertSql =
 		if (!evtValues.isEmpty()) {
 			const auto sql = QByteArray(
 				"INSERT INTO teleforge_events (tenant_id,content_hash,"
-				"event_type,chat_id_h,account_id_h,message_id_h,payload,"
+				"event_type,chat_id_h,account_id_h,message_id_h,"
 				"created_at) VALUES ")
 				+ evtValues.join(',')
 				+ " ON CONFLICT (tenant_id,content_hash,event_type) DO NOTHING";
@@ -378,24 +483,33 @@ constexpr auto kEmbeddingUpsertSql =
 	if (!DoUpdateStamp(conn, tenantId, rows, now)) {
 		return fail();
 	}
-	PQclear(PQexec(conn, "COMMIT"));
-	return true;
+	return exec("COMMIT") || fail();
 }
 
 // Blocking; runs on a worker thread. Ids are blinded (HMAC), the vector is
 // orthogonally projected (cosine preserved, raw vector hidden) and title/
 // summary are encrypted — the row stays useful for same-account similarity
 // search but opaque to anyone without the key.
-void UploadEmbeddings(
+[[nodiscard]] bool UploadEmbeddings(
 		PGconn *conn,
 		const QString &tenantId,
 		const std::vector<EmbeddingRow> &embeddings,
-		const QByteArray &key) {
+		const QByteArray &key,
+		QString &error) {
 	if (embeddings.empty()) {
-		return;
+		return true;
 	}
-	auto err = QString();
-	PQclear(PQexec(conn, "BEGIN"));
+	const auto check = [&](PGresult *res) {
+		const auto ok = res && PQresultStatus(res) == PGRES_COMMAND_OK;
+		if (!ok) {
+			error = QString::fromUtf8(PQerrorMessage(conn)).trimmed();
+		}
+		PQclear(res);
+		return ok;
+	};
+	if (!check(PQexec(conn, "BEGIN"))) {
+		return false;
+	}
 	const auto tenant = tenantId.toUtf8();
 	for (const auto &row : embeddings) {
 		const auto memoryIdH = HmacId(row.memoryId, key).toUtf8();
@@ -429,33 +543,26 @@ void UploadEmbeddings(
 		};
 		auto res = PQexecParams(
 			conn, kEmbeddingUpsertSql, 11, nullptr, values, nullptr, nullptr, 0);
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK) {
-			err = QString::fromUtf8(PQerrorMessage(conn)).trimmed();
-			if (res) {
-				PQclear(res);
-			}
-			break;
+		if (!check(res)) {
+			PQclear(PQexec(conn, "ROLLBACK"));
+			return false;
 		}
-		PQclear(res);
 	}
-	if (err.isEmpty()) {
-		PQclear(PQexec(conn, "COMMIT"));
-	} else {
-		PQclear(PQexec(conn, "ROLLBACK"));
-		LOG(("TeleForge Sync PG: embeddings upload failed: %1").arg(err));
-	}
+	return check(PQexec(conn, "COMMIT"));
 }
 
 // Blocking; runs on a worker thread.
 [[nodiscard]] bool DoDownloadMessages(
 		PGconn *conn,
 		const QString &tenantId,
+		qint64 afterSeq,
 		std::vector<SyncMessageRow> &out,
 		QString &error) {
 	const auto tenant = tenantId.toUtf8();
-	const char *values[1] = { tenant.constData() };
+	const auto since = QByteArray::number(afterSeq);
+	const char *values[2] = { tenant.constData(), since.constData() };
 	auto res = PQexecParams(
-		conn, kSelectMessagesSql, 1, nullptr, values, nullptr, nullptr, 0);
+		conn, kSelectMessagesSql, 2, nullptr, values, nullptr, nullptr, 0);
 	if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
 		error = QString::fromUtf8(PQerrorMessage(conn)).trimmed();
 		if (res) {
@@ -482,6 +589,7 @@ void UploadEmbeddings(
 		const QString &tenantId,
 		QString &shaOut,
 		qint64 &revisionOut,
+		qint64 &seqOut,
 		QString &error) {
 	auto conn = Connect(connString, error);
 	if (!conn) {
@@ -517,6 +625,33 @@ void UploadEmbeddings(
 		revisionOut = QString::fromUtf8(PQgetvalue(res, 0, 1)).toLongLong();
 	}
 	PQclear(res);
+
+	// The counter is what peers compare; sha256 stays for diagnostics only.
+	constexpr auto kSelectSeqSql =
+		"SELECT GREATEST("
+		"COALESCE((SELECT MAX(seq) FROM teleforge_messages WHERE tenant_id=$1),0),"
+		"COALESCE((SELECT MAX(seq) FROM teleforge_events WHERE tenant_id=$1),0),"
+		"COALESCE((SELECT MAX(seq) FROM teleforge_embeddings WHERE tenant_id=$1),0))";
+	auto seqRes = PQexecParams(
+		conn,
+		kSelectSeqSql,
+		1,
+		nullptr,
+		values,
+		lengths,
+		formats,
+		0);
+	if (!seqRes || PQresultStatus(seqRes) != PGRES_TUPLES_OK) {
+		error = QString::fromUtf8(PQerrorMessage(conn)).trimmed();
+		if (seqRes) {
+			PQclear(seqRes);
+		}
+		return false;
+	}
+	if (PQntuples(seqRes) > 0) {
+		seqOut = QString::fromUtf8(PQgetvalue(seqRes, 0, 0)).toLongLong();
+	}
+	PQclear(seqRes);
 	return true;
 }
 
@@ -524,23 +659,25 @@ void UploadEmbeddings(
 
 void PgFetchRemoteStamp(
 		not_null<Main::Session*> session,
-		Fn<void(bool ok, QString sha256, qint64 revision, QString error)> done) {
+		Fn<void(bool ok, QString sha256, qint64 revision, qint64 lastSeq, QString error)> done) {
 	const auto connString = ConnStringFromSettings();
 	const auto tenantId = PgTenantId(session);
 	const auto sessionPtr = session.get();
 	crl::async([=] {
 		auto sha = QString();
 		auto revision = qint64(0);
+		auto lastSeq = qint64(0);
 		auto error = QString();
 		const auto ok = DoFetchStamp(
 			connString,
 			tenantId,
 			sha,
 			revision,
+			lastSeq,
 			error);
 		crl::on_main(sessionPtr, [=] {
 			if (done) {
-				done(ok, sha, revision, error);
+				done(ok, sha, revision, lastSeq, error);
 			}
 		});
 	});
@@ -549,19 +686,31 @@ void PgFetchRemoteStamp(
 void RunPgUpload(
 		not_null<Main::Session*> session,
 		const QByteArray &syncKey,
+		const QByteArray &archiveKey,
 		Fn<void(bool ok, QString error)> done,
 		Fn<void(int done, int total)> onProgress) {
+	if (archiveKey.size() != 32) {
+		if (done) done(false, MissingArchiveKey());
+		return;
+	}
 	// Build encrypted, id-blinded rows on the main thread (touches SQLite).
-	const auto rows = CollectMessageRows(syncKey);
-	const auto embeddings = CollectEmbeddingRows();
 	const auto connString = ConnStringFromSettings();
 	const auto tenantId = PgTenantId(session);
+	const auto journal = JournalUploadFor(session, connString, archiveKey);
+	const auto scope = u"pg-"_q + UploadScope(
+		syncKey,
+		connString,
+		tenantId.toUtf8());
+	const auto rows = CollectPendingMessageRows(syncKey, scope);
+	const auto embeddings = CollectEmbeddingRows();
 	const auto sessionPtr = session.get();
 	const auto total = int(rows.size());
 	crl::async([=] {
 		auto error = QString();
 		auto conn = Connect(connString, error);
 		auto ok = false;
+		auto journalOk = false;
+		auto more = false;
 		if (conn) {
 			const auto onRow = [=](int doneCount) {
 				crl::on_main(sessionPtr, [=] {
@@ -573,24 +722,127 @@ void RunPgUpload(
 			ok = EnsureSchema(conn, error)
 				&& DoUploadMessages(conn, tenantId, rows, error, onRow);
 			if (ok) {
-				UploadEmbeddings(conn, tenantId, embeddings, syncKey);
+				ok = UploadEmbeddings(conn, tenantId, embeddings, syncKey, error);
+			}
+			auto archiveError = QString();
+			journalOk = UploadJournal(conn, journal, archiveError, more);
+			if (!journalOk) {
+				error = error.isEmpty() ? archiveError : error + u"; "_q + archiveError;
 			}
 			PQfinish(conn);
 		}
+		if (ok) {
+			MarkMessageRowsUploaded(rows, scope);
+		}
 		crl::on_main(sessionPtr, [=] {
-			if (!ok) {
+			if (more) scheduleArchiveCatchUp(not_null<Main::Session*>(sessionPtr));
+			if (!ok || !journalOk) {
 				LOG(("TeleForge Sync PG: upload failed: %1").arg(error));
 			}
 			if (done) {
-				done(ok, error);
+				done(ok && journalOk, error);
 			}
 		});
+	});
+}
+
+void RunPgArchiveRecovery(
+		not_null<Main::Session*> session,
+		const QByteArray &archiveKey,
+		Fn<void(bool ok, QString message)> done) {
+	if (archiveKey.size() != 32) {
+		if (done) done(false, MissingArchiveKey());
+		return;
+	}
+	const auto connection = ConnStringFromSettings();
+	if (connection.trimmed().isEmpty()) {
+		if (done) done(false, u"Save a PostgreSQL connection first."_q);
+		return;
+	}
+	const auto tenant = PgTenantId(session).toStdString();
+	const auto account = std::uint64_t(session->userId().bare & PeerId::kChatTypeMask);
+	const auto parent = QDir(cWorkingDir()).absoluteFilePath(u"tdata"_q);
+	const auto weak = base::make_weak(session);
+	crl::async([=] {
+		const auto report = [=](bool ok, QString message) {
+			crl::on_main([=] {
+				if (weak && done) done(ok, message);
+			});
+		};
+		static auto mutex = std::mutex();
+		const auto lock = std::unique_lock(mutex, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			report(false, u"Archive recovery is already running."_q);
+			return;
+		}
+		try {
+			// Keep plaintext under a private, unique directory. On failure only
+			// this run's temporary output is removed, never a previous staging DB.
+			auto output = QTemporaryDir(parent + u"/teleforge-archive-recovery-XXXXXX"_q);
+			if (!output.isValid()) {
+				report(false, u"Could not create a private archive recovery directory."_q);
+				return;
+			}
+			auto error = QString();
+			const auto conn = std::unique_ptr<PGconn, decltype(&PQfinish)>(
+				Connect(connection, error), PQfinish);
+			if (!conn) {
+				// Connection diagnostics can include settings or credentials.
+				report(false, u"Could not connect to the saved PostgreSQL server. Check the connection and SSH settings."_q);
+				return;
+			}
+			const auto archive = MakeArchiveConnector(conn.get());
+			const auto staging = QDir(output.path()).filePath(u"staging"_q);
+			const auto result = Cloud::StageArchiveRecovery(
+				std::filesystem::path(staging.toStdU16String()),
+				account,
+				tenant,
+				archiveKey.toStdString(),
+				8,
+				*archive);
+			output.setAutoRemove(false);
+			const auto summary = (result.inserted || result.duplicates)
+				? u"Recovered %1 archive events (%2 duplicates)."_q
+					.arg(qulonglong(result.inserted))
+					.arg(qulonglong(result.duplicates))
+				: u"No archive events were found for this account. The archive key could not be verified."_q;
+			report(true, u"%1 The live database was not changed.\n\nStaging file: %2"_q.arg(
+				summary,
+				QDir::toNativeSeparators(staging + u"/archive-staging.sqlite3"_q)));
+		} catch (const std::filesystem::filesystem_error &) {
+			report(false, u"Could not access the local archive staging directory."_q);
+		} catch (const std::exception &e) {
+			report(false, u"Archive recovery failed: %1"_q.arg(QString::fromUtf8(e.what())));
+		}
+	});
+}
+
+void RunPgArchiveUpload(
+		not_null<Main::Session*> session,
+		const QByteArray &archiveKey,
+		Fn<void(bool more)> done) {
+	const auto connection = ConnStringFromSettings();
+	const auto job = JournalUploadFor(session, connection, archiveKey);
+	const auto sessionPtr = session.get();
+	crl::async([=] {
+		// Keep repeated freshness notifications from spawning parallel catch-ups.
+		static auto mutex = std::mutex();
+		const auto lock = std::unique_lock(mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return;
+		auto error = QString();
+		auto more = false;
+		const auto conn = std::unique_ptr<PGconn, decltype(&PQfinish)>(Connect(connection, error), PQfinish);
+		if (!conn || !UploadJournal(conn.get(), job, error, more)) {
+			LOG(("TeleForge Sync PG: archive catch-up failed: %1").arg(error));
+		}
+		crl::on_main(sessionPtr, [=] { if (done) done(more); });
 	});
 }
 
 void RunPgDownload(
 		not_null<Main::Session*> session,
 		const QByteArray &syncKey,
+		qint64 afterSeq,
 		Fn<void(bool ok, QString error)> done) {
 	const auto connString = ConnStringFromSettings();
 	const auto tenantId = PgTenantId(session);
@@ -603,7 +855,7 @@ void RunPgDownload(
 		auto ok = false;
 		if (conn) {
 			ok = EnsureSchema(conn, error)
-				&& DoDownloadMessages(conn, tenantId, rows, error);
+				&& DoDownloadMessages(conn, tenantId, afterSeq, rows, error);
 			PQfinish(conn);
 		}
 		crl::on_main(sessionPtr, [=] {
@@ -616,9 +868,10 @@ void RunPgDownload(
 			}
 			// Merge into the local DB on the main thread (touches SQLite). The
 			// remote is only a replica — this never removes local data.
-			ApplyMessageRows(rows, key);
+			const auto applied = ApplyMessageRows(rows, key);
 			if (done) {
-				done(true, QString());
+				done(applied, applied ? QString()
+				: u"Не удалось применить часть записей. Проверьте ключ архива и локальную базу."_q);
 			}
 		});
 	});
@@ -642,6 +895,26 @@ void PgTestConnection(
 	});
 }
 
+QString PgConnStringFromSettings() {
+	return ConnStringFromSettings();
+}
+
+std::optional<Archive::Config> PgArchiveConfig(
+		not_null<Main::Session*> session,
+		const QByteArray &archiveKey) {
+	if (archiveKey.size() != 32) {
+		return std::nullopt;
+	}
+	const auto job = JournalUploadFor(session, ConnStringFromSettings(), archiveKey);
+	auto config = Archive::Config();
+	config.journalPath = job.path.toUtf8().toStdString();
+	config.tenant = job.tenant.toStdString();
+	config.accountId = job.account;
+	config.key.assign(archiveKey.constData(), std::size_t(archiveKey.size()));
+	config.destination = job.destination.toStdString();
+	return config;
+}
+
 #else // TELEFORGE_WITH_POSTGRES
 
 namespace {
@@ -652,9 +925,20 @@ namespace {
 
 } // namespace
 
+QString PgConnStringFromSettings() {
+	return QString();
+}
+
+std::optional<Archive::Config> PgArchiveConfig(
+		not_null<Main::Session*>,
+		const QByteArray &) {
+	return std::nullopt;
+}
+
 void RunPgUpload(
 		not_null<Main::Session*> session,
 		const QByteArray &syncKey,
+		const QByteArray &archiveKey,
 		Fn<void(bool ok, QString error)> done,
 		Fn<void(int done, int total)> onProgress) {
 	if (done) {
@@ -662,9 +946,24 @@ void RunPgUpload(
 	}
 }
 
+void RunPgArchiveRecovery(
+		not_null<Main::Session*> session,
+		const QByteArray &archiveKey,
+		Fn<void(bool ok, QString message)> done) {
+	if (done) done(false, NotCompiledError());
+}
+
+void RunPgArchiveUpload(
+		not_null<Main::Session*> session,
+		const QByteArray &archiveKey,
+		Fn<void(bool more)> done) {
+	if (done) done(false);
+}
+
 void RunPgDownload(
 		not_null<Main::Session*> session,
 		const QByteArray &syncKey,
+		qint64 afterSeq,
 		Fn<void(bool ok, QString error)> done) {
 	if (done) {
 		done(false, NotCompiledError());
@@ -681,9 +980,9 @@ void PgTestConnection(
 
 void PgFetchRemoteStamp(
 		not_null<Main::Session*> session,
-		Fn<void(bool ok, QString sha256, qint64 revision, QString error)> done) {
+		Fn<void(bool ok, QString sha256, qint64 revision, qint64 lastSeq, QString error)> done) {
 	if (done) {
-		done(false, QString(), 0, NotCompiledError());
+		done(false, QString(), 0, 0, NotCompiledError());
 	}
 }
 

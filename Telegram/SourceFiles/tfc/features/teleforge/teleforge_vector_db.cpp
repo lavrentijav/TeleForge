@@ -19,6 +19,7 @@ namespace {
 
 constexpr auto kDatasetHashArtifactType = "dataset_version";
 constexpr auto kRemoteHashArtifactName = "remote";
+constexpr auto kRemoteSeqArtifactName = "remote_seq";
 
 struct Index {
 	bool valid = false;
@@ -283,6 +284,39 @@ QString KnownRemoteHash() {
 		}
 	}
 	return best ? QString::fromStdString(best->payload) : QString();
+}
+
+qint64 KnownRemoteSeq() {
+	auto best = std::optional<Storage::SyncArtifactRecord>();
+	for (const auto &artifact
+			: Storage::loadSyncArtifacts(kDatasetHashArtifactType)) {
+		if (artifact.artifactName != kRemoteSeqArtifactName) {
+			continue;
+		}
+		if (!best || artifact.updatedAt >= best->updatedAt) {
+			best = artifact;
+		}
+	}
+	return best
+		? QString::fromStdString(best->payload).toLongLong()
+		: qint64(0);
+}
+
+void SetKnownRemoteSeq(qint64 seq) {
+	auto record = Storage::SyncArtifactRecord{
+		.artifactType = kDatasetHashArtifactType,
+		.artifactName = kRemoteSeqArtifactName,
+		.payload = QString::number(seq).toStdString(),
+		.updatedAt = base::unixtime::now(),
+	};
+	for (const auto &artifact
+			: Storage::loadSyncArtifacts(kDatasetHashArtifactType)) {
+		if (artifact.artifactName == kRemoteSeqArtifactName) {
+			record.id = artifact.id;
+			break;
+		}
+	}
+	Storage::storeSyncArtifact(record);
 }
 
 bool IsStale() {

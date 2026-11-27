@@ -435,11 +435,14 @@ void PeerData::paintUserpic(
 		return;
 	}
 	const auto size = context.size;
-	const auto cloud = userpicCloudImage(view);
-	const auto ratio = style::DevicePixelRatio();
 	if (context.shape == Ui::PeerUserpicShape::Auto) {
 		context.shape = userpicShape();
 	}
+	if (TfUserpic::PaintLocalAvatar(this, p, context.position, size, context.shape)) {
+		return;
+	}
+	const auto cloud = userpicCloudImage(view);
+	const auto ratio = style::DevicePixelRatio();
 	Ui::ValidateUserpicCache(
 		view,
 		cloud,

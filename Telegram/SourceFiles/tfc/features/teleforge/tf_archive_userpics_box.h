@@ -12,6 +12,7 @@ namespace TeleForge::PeerArchive {
 
 void ShowArchiveUserpicsBox(
 	not_null<Window::SessionController*> controller,
+	not_null<UserData*> user,
 	const std::vector<UserpicEntry> &userpics);
 
 } // namespace TeleForge::PeerArchive

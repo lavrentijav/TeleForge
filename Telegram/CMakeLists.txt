@@ -144,6 +144,8 @@ set(teleforge_extension_files
         tfc/utils/tf_mapper.h
         tfc/utils/qt_key_modifiers_extended.h
         tfc/utils/telegram_helpers.cpp
+        tfc/utils/tf_text_similarity.cpp
+        tfc/utils/tf_text_similarity.h
         tfc/utils/tf_delete_actions.cpp
         tfc/utils/tf_delete_actions.h
         tfc/utils/telegram_helpers.h
@@ -207,6 +209,8 @@ set(teleforge_extension_files
         tfc/ui/context_menu/menu_item_subtext.h
         tfc/ui/ghost_online_bar.cpp
         tfc/ui/ghost_online_bar.h
+        tfc/ui/tf_ghost_button.cpp
+        tfc/ui/tf_ghost_button.h
         tfc/ui/ghost_online_warn.cpp
         tfc/ui/ghost_online_warn.h
         tfc/ui/teleforge_upload_bar.cpp
@@ -296,6 +300,8 @@ set(teleforge_extension_files
         tfc/features/filters/filters_utils.h
         tfc/features/subscription/teleforge_subscription.cpp
         tfc/features/subscription/teleforge_subscription.h
+        tfc/features/teleforge/teleforge_ai_worker.cpp
+        tfc/features/teleforge/teleforge_ai_worker.h
         tfc/features/teleforge/teleforge_bootstrap.cpp
         tfc/features/teleforge/teleforge_bootstrap.h
         tfc/features/teleforge/teleforge_core.cpp
@@ -343,6 +349,8 @@ set(teleforge_extension_files
         tfc/features/teleforge/tf_archive_userpics_box.h
         tfc/features/teleforge/tf_archive_users_box.cpp
         tfc/features/teleforge/tf_archive_users_box.h
+        tfc/features/teleforge/tf_memory_box.cpp
+        tfc/features/teleforge/tf_memory_box.h
         tfc/ui/settings/settings_spy.cpp
         tfc/ui/settings/settings_spy.h
         tfc/features/teleforge/tf_chat_wallpaper_save.cpp
@@ -353,6 +361,14 @@ set(teleforge_extension_files
         tfc/features/sync/teleforge_sync.h
         tfc/features/sync/teleforge_sync_crypto.cpp
         tfc/features/sync/teleforge_sync_crypto.h
+        tfc/features/sync/teleforge_bootstrap_crypto.cpp
+        tfc/features/sync/teleforge_bootstrap_crypto.h
+        tfc/features/sync/teleforge_archive_crypto.cpp
+        tfc/features/sync/teleforge_archive_crypto.h
+        tfc/features/sync/teleforge_profile_archive.cpp
+        tfc/features/sync/teleforge_profile_archive.h
+        tfc/features/sync/teleforge_bootstrap_config.cpp
+        tfc/features/sync/teleforge_bootstrap_config.h
         tfc/features/sync/teleforge_sync_embeddings.cpp
         tfc/features/sync/teleforge_sync_embeddings.h
         tfc/features/sync/teleforge_sync_files.cpp
@@ -363,14 +379,57 @@ set(teleforge_extension_files
         tfc/features/sync/teleforge_sync_mysql.h
         tfc/features/sync/teleforge_sync_pg.cpp
         tfc/features/sync/teleforge_sync_pg.h
+        tfc/features/sync/teleforge_archive_event.cpp
+        tfc/features/sync/teleforge_archive_event.h
+        tfc/features/sync/teleforge_journal_cloud_bridge.cpp
+        tfc/features/sync/teleforge_journal_cloud_bridge.h
+        tfc/features/archive/archive_connector_factory.cpp
+        tfc/features/archive/archive_connector_factory.h
+        tfc/ui/boxes/archive_search_box.cpp
+        tfc/ui/boxes/archive_search_box.h
+        tfc/features/archive/archive_hooks.cpp
+        tfc/features/archive/archive_hooks.h
+        tfc/features/archive/archive_search.cpp
+        tfc/features/archive/archive_search.h
+        tfc/features/archive/archive_search_service.cpp
+        tfc/features/archive/archive_search_service.h
+        tfc/features/archive/archive_text_normalize.cpp
+        tfc/features/archive/archive_text_normalize.h
+        tfc/features/archive/archive_module.cpp
+        tfc/features/archive/archive_module.h
+        tfc/features/sync/teleforge_archive_mysql.cpp
+        tfc/features/sync/teleforge_archive_mysql.h
+        tfc/features/sync/teleforge_archive_pg.cpp
+        tfc/features/sync/teleforge_archive_pg.h
+        tfc/features/sync/teleforge_archive_connector.h
+        tfc/features/sync/teleforge_archive_recovery.cpp
+        tfc/features/sync/teleforge_archive_recovery.h
+        tfc/features/sync/teleforge_archive_recovery_crypto.cpp
+        tfc/features/sync/teleforge_archive_recovery_crypto.h
+        tfc/features/sync/teleforge_archive_recovery_sqlite.cpp
+        tfc/features/sync/teleforge_archive_recovery_sqlite.h
+        tfc/features/sync/teleforge_archive_sqlite.cpp
+        tfc/features/sync/teleforge_archive_sqlite.h
+        tfc/features/sync/teleforge_cloud_outbox.cpp
+        tfc/features/sync/teleforge_cloud_outbox.h
+        tfc/features/sync/teleforge_cloud_drain.cpp
+        tfc/features/sync/teleforge_cloud_drain.h
+        tfc/features/sync/teleforge_sync_watch.cpp
+        tfc/features/sync/teleforge_sync_watch.h
         tfc/features/sync/teleforge_ssh_tunnel.cpp
         tfc/features/sync/teleforge_ssh_tunnel.h
         tfc/features/sync/teleforge_sync_snapshot.cpp
         tfc/features/sync/teleforge_sync_snapshot.h
         tfc/features/sync/teleforge_sync_rows.cpp
         tfc/features/sync/teleforge_sync_rows.h
+        tfc/features/sync/teleforge_sync_salt.cpp
+        tfc/features/sync/teleforge_sync_salt.h
         tfc/features/sync/teleforge_sync_transport.cpp
         tfc/features/sync/teleforge_sync_transport.h
+        tfc/features/spy/exact_presence.cpp
+        tfc/features/spy/exact_presence.h
+        tfc/features/spy/exact_presence_store.cpp
+        tfc/features/spy/exact_presence_store.h
         tfc/features/spy/online_tracker.cpp
         tfc/features/spy/online_tracker.h
         tfc/features/spy/online_history_storage.cpp
@@ -2828,6 +2887,8 @@ if (WIN32)
         # property key must be the absolute path under SourceFiles.
         set_source_files_properties(
             "${src_loc}/tfc/features/sync/teleforge_sync_pg.cpp"
+            "${src_loc}/tfc/features/sync/teleforge_archive_pg.cpp"
+            "${src_loc}/tfc/features/sync/teleforge_sync_watch.cpp"
             PROPERTIES
             INCLUDE_DIRECTORIES "${PostgreSQL_INCLUDE_DIRS}")
         target_link_libraries(Telegram PRIVATE ${PostgreSQL_LIBRARIES})
@@ -2881,6 +2942,7 @@ if (WIN32)
         # Scope connector headers to the single backend TU (same reason as PG).
         set_source_files_properties(
             "${src_loc}/tfc/features/sync/teleforge_sync_mysql.cpp"
+            "${src_loc}/tfc/features/sync/teleforge_archive_mysql.cpp"
             PROPERTIES
             INCLUDE_DIRECTORIES "${_tf_mysql_incdir};${_tf_mysql_incparent}")
         target_link_libraries(Telegram PRIVATE "${_tf_mysql_lib}")
@@ -3301,3 +3363,9 @@ if (LINUX AND DESKTOP_APP_USE_PACKAGED)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.teleforge.desktop.service" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/dbus-1/services")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.teleforge.desktop.metainfo.xml" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/metainfo")
 endif()
+
+# The bundled SQLite amalgamation contains FTS5 but only builds it with this
+# define; the archive search index needs it.
+set_source_files_properties(
+    "${src_loc}/tfc/libs/sqlite/sqlite3.c"
+    PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5=1")

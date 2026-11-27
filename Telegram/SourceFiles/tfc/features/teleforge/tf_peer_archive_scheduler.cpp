@@ -32,8 +32,6 @@ constexpr auto kSchedulerTickMs = 5000;
 
 enum class PollKind {
 	Chat,
-	Online,
-	Profile,
 };
 
 struct DueItem {
@@ -41,16 +39,6 @@ struct DueItem {
 	long long id = 0;
 	int overdue = 0;
 };
-
-auto &LastOnlinePoll() {
-	static auto result = base::flat_map<long long, int>();
-	return result;
-}
-
-auto &LastProfilePoll() {
-	static auto result = base::flat_map<long long, int>();
-	return result;
-}
 
 auto &LastChatPoll() {
 	static auto result = base::flat_map<long long, int>();
@@ -67,19 +55,8 @@ auto &Scheduled() {
 	return scheduled;
 }
 
-auto &SeenPrivateUsers() {
-	static auto result = base::flat_set<long long>();
-	return result;
-}
-
 [[nodiscard]] bool ShouldRun() {
 	return archiveEnabled() || TeleForge::Spy::spyModeGloballyEnabled();
-}
-
-[[nodiscard]] bool HasPrivateChat(
-		not_null<Main::Session*> session,
-		not_null<UserData*> user) {
-	return session->data().historyLoaded(user) != nullptr;
 }
 
 void CollectChats(
@@ -111,109 +88,6 @@ void CollectChats(
 	}
 }
 
-void CollectPrivateUsers(
-		not_null<Main::Session*> session,
-		not_null<const Dialogs::MainList*> list) {
-	if (!list->loaded()) {
-		return;
-	}
-	for (const auto &row : list->indexed()->all()) {
-		const auto history = row->history();
-		if (!history) {
-			continue;
-		}
-		const auto user = history->peer->asUser();
-		if (!user || user->isSelf() || user->isServiceUser()) {
-			continue;
-		}
-		SeenPrivateUsers().emplace(
-			static_cast<long long>(user->id.value));
-	}
-}
-
-void CollectUsers(
-		not_null<Main::Session*> session,
-		int knownOnlineInterval,
-		int privateOnlineInterval,
-		int privateProfileInterval,
-		int otherProfileInterval,
-		int now,
-		std::vector<DueItem> &candidates) {
-	const auto profiles = TeleForge::Storage::Db().get_all<ProfileRecord>(
-		where(c(&ProfileRecord::accountId) == archiveAccountId(session)));
-	for (const auto &profile : profiles) {
-		const auto peer = session->data().peerLoaded(
-			DeserializePeerId(static_cast<quint64>(profile.peerId)));
-		const auto user = peer ? peer->asUser() : nullptr;
-		if (!user || user->isSelf() || user->isServiceUser()) {
-			continue;
-		}
-		const auto uid = static_cast<long long>(user->id.value);
-		const auto isPrivate = HasPrivateChat(session, user)
-			|| SeenPrivateUsers().contains(uid);
-		const auto profileInterval = isPrivate
-			? privateProfileInterval
-			: otherProfileInterval;
-
-		const auto profileIt = LastProfilePoll().find(uid);
-		const auto lastProfile = (profileIt != end(LastProfilePoll()))
-			? profileIt->second
-			: 0;
-		candidates.push_back({
-			.kind = PollKind::Profile,
-			.id = uid,
-			.overdue = now - lastProfile - profileInterval,
-		});
-	}
-
-	session->data().enumerateUsers([&](not_null<UserData*> user) {
-		if (user->isSelf() || user->isServiceUser()) {
-			return;
-		}
-		const auto uid = static_cast<long long>(user->id.value);
-		if (!TeleForge::Spy::isSpyEnabledForUser(uid)) {
-			return;
-		}
-		const auto isPrivate = HasPrivateChat(session, user)
-			|| SeenPrivateUsers().contains(uid);
-		const auto onlineInterval = isPrivate
-			? privateOnlineInterval
-			: knownOnlineInterval;
-		const auto onlineIt = LastOnlinePoll().find(uid);
-		const auto lastOnline = (onlineIt != end(LastOnlinePoll()))
-			? onlineIt->second
-			: 0;
-		candidates.push_back({
-			.kind = PollKind::Online,
-			.id = uid,
-			.overdue = now - lastOnline - onlineInterval,
-		});
-	});
-}
-
-void PollUserOnline(
-		not_null<Main::Session*> session,
-		not_null<UserData*> user,
-		int precisionSeconds) {
-	const auto weak = base::make_weak(session);
-	session->api().request(MTPusers_GetUsers(
-		MTP_vector<MTPInputUser>(1, user->inputUser())
-	)).done([=](const MTPVector<MTPUser> &result) {
-		if (!weak) {
-			return;
-		}
-		weak->data().processUsers(result);
-	}).fail([=](const MTP::Error &error) {
-		archiveNoteApiFailure(error.type());
-	}).send();
-	LastOnlinePoll()[user->id.value] = base::unixtime::now();
-	setOnlinePollPrecisionSeconds(user->id.value, precisionSeconds);
-}
-
-void PollUserProfile(not_null<Main::Session*> session, not_null<UserData*> user) {
-	session->api().requestFullPeer(user);
-	LastProfilePoll()[user->id.value] = base::unixtime::now();
-}
 
 void PollChat(not_null<Main::Session*> session, not_null<PeerData*> peer) {
 	scanOpenedChat(session, peer);
@@ -231,16 +105,6 @@ void ProcessTick(not_null<Main::Session*> session) {
 	const auto &settings = TfSettings::getInstance();
 	const auto now = base::unixtime::now();
 	const auto chatInterval = settings.archiveChatRefreshSeconds();
-	const auto knownOnline = settings.archiveKnownUserOnlineSeconds();
-	const auto privateOnline = settings.archivePrivateOnlineSeconds();
-	const auto privateProfile = settings.archivePrivateProfileSeconds();
-	const auto otherProfile = settings.archiveOtherProfileSeconds();
-
-	SeenPrivateUsers().clear();
-	CollectPrivateUsers(session, session->data().chatsList());
-	if (const auto folder = session->data().folderLoaded(Data::Folder::kId)) {
-		CollectPrivateUsers(session, session->data().chatsList(folder));
-	}
 
 	auto candidates = std::vector<DueItem>();
 	CollectChats(
@@ -257,14 +121,6 @@ void ProcessTick(not_null<Main::Session*> session) {
 			now,
 			candidates);
 	}
-	CollectUsers(
-		session,
-		knownOnline,
-		privateOnline,
-		privateProfile,
-		otherProfile,
-		now,
-		candidates);
 
 	if (candidates.empty()) {
 		return;
@@ -287,27 +143,6 @@ void ProcessTick(not_null<Main::Session*> session) {
 		if (peer) {
 			PollChat(session, peer);
 		}
-		break;
-	}
-	case PollKind::Online: {
-		const auto user = session->data().userLoaded(UserId(best->id));
-		if (!user) {
-			break;
-		}
-		const auto isPrivate = HasPrivateChat(session, user)
-			|| SeenPrivateUsers().contains(best->id);
-		PollUserOnline(
-			session,
-			user,
-			isPrivate ? privateOnline : knownOnline);
-		break;
-	}
-	case PollKind::Profile: {
-		const auto user = session->data().userLoaded(UserId(best->id));
-		if (!user) {
-			break;
-		}
-		PollUserProfile(session, user);
 		break;
 	}
 	}

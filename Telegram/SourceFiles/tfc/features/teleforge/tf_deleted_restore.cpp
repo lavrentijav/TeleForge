@@ -6,6 +6,7 @@
 #include "tfc/tf_settings.h"
 #include "tfc/data/entities.h"
 #include "tfc/data/messages_storage.h"
+#include "tfc/data/tf_database.h"
 #include "tfc/utils/tf_mapper.h"
 #include "base/call_delayed.h"
 #include "base/flat_set.h"
@@ -93,6 +94,13 @@ void RestoreOne(
 
 } // namespace
 
+// A chat switch must not re-read the stored rows when nothing new was saved:
+// the SELECT below pulls up to deletedRestoreLimit() rows with all their columns.
+[[nodiscard]] auto &ScannedRevision() {
+	static auto value = std::map<PeerId, unsigned long long>();
+	return value;
+}
+
 void restoreForHistory(not_null<History*> history) {
 	const auto &settings = TfSettings::getInstance();
 	if (!settings.saveDeletedMessages() || !settings.showDeletedInChat()) {
@@ -103,6 +111,11 @@ void restoreForHistory(not_null<History*> history) {
 	if (limit <= 0) {
 		return;
 	}
+	const auto revision = TfDatabase::deletedMessagesRevision();
+	if (ScannedRevision()[peer->id] == revision) {
+		return;
+	}
+	ScannedRevision()[peer->id] = revision;
 	auto stored = TfMessages::getDeletedMessages(peer, 0, 0, 0, limit);
 	if (stored.empty()) {
 		return;

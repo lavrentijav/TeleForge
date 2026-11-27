@@ -35,6 +35,7 @@ struct PersonalityCoreRecord {
 	std::string rerankModelPath;
 	bool autoSendEnabled = false;
 	bool visionEnabled = false;
+	bool toolsEnabled = false;
 	// Cloud sync backend: 0 = Telegram sync chat, 1 = PostgreSQL, 2 = MySQL.
 	int cloudBackend = 0;
 	// Connection string (key=value tokens) shared by the PostgreSQL and MySQL
@@ -111,6 +112,12 @@ struct MemoryEmbeddingRecord {
 	int updatedAt = 0;
 };
 
+/// Both memory tables in one snapshot: two queries instead of one per row.
+struct MemoryState {
+	std::vector<MemoryItemRecord> items;
+	std::vector<MemoryEmbeddingRecord> embeddings;
+};
+
 struct MemorySyncEventRecord {
 	int id = 0;
 	std::string eventType;
@@ -136,16 +143,21 @@ std::optional<PersonalityCoreRecord> loadPersonalityCore();
 void upsertPersonalityCore(const PersonalityCoreRecord &record);
 
 std::optional<PerChatSettingsRecord> loadPerChatSettings(long long peerId);
-void upsertPerChatSettings(const PerChatSettingsRecord &record);
+bool upsertPerChatSettings(const PerChatSettingsRecord &record);
 [[nodiscard]] PerChatSettingsRecord effectivePerChatSettings(long long peerId);
 void removePerChatSettings(long long peerId);
 void ensureGlobalTeleForgeDefaultsRow();
+
+/// Rows of chats with AI auto-answer enabled, newest first. The global
+/// defaults row is not a chat and is never returned.
+std::vector<PerChatSettingsRecord> listChatsWithAiEnabled();
 
 std::vector<MemoryItemRecord> loadMemoryItems();
 std::optional<MemoryItemRecord> loadMemoryItem(int id);
 int upsertMemoryItem(const MemoryItemRecord &record);
 void upsertMemoryEmbedding(const MemoryEmbeddingRecord &record);
 std::optional<MemoryEmbeddingRecord> loadMemoryEmbedding(int memoryId);
+[[nodiscard]] MemoryState loadMemoryState();
 void enqueueMemorySyncEvent(const MemorySyncEventRecord &record);
 std::vector<MemorySyncEventRecord> loadPendingMemorySyncEvents(int limit = 128);
 void markMemorySyncEventDispatched(int id, int dispatchedAt);

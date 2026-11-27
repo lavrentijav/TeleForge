@@ -7,6 +7,7 @@
 #include "tfc/tf_lang.h"
 
 #include "qjsondocument.h"
+#include <QJsonObject>
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "lang/lang_instance.h"
@@ -56,12 +57,32 @@ void ApplyBundledRussianOverlay() {
 	}
 }
 
+bool ApplyLocalLanguagePack() {
+	auto file = QFile(cWorkingDir() + u"tdata/teleforge/local_locale.json"_q);
+	if (!file.exists()) return false;
+	if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024) {
+		LOG(("TeleForge: cannot read local locale pack."));
+		return false;
+	}
+	const auto root = QJsonDocument::fromJson(file.readAll()).object();
+	const auto fallback = root.value(u"fallback"_q).toString();
+	const auto strings = root.value(u"strings"_q);
+	if ((fallback != u"en"_q && fallback != u"ru"_q) || !strings.isObject()) {
+		LOG(("TeleForge: invalid local locale pack; expected fallback en/ru and strings object."));
+		return false;
+	}
+	if (fallback == u"ru"_q) ApplyBundledRussianOverlay();
+	TfLanguage::currentInstance()->applyLanguageJson(QJsonDocument(strings.toObject()));
+	return true;
+}
+
 } // namespace
 
 TfLanguage::TfLanguage() = default;
 
 void TfLanguage::init() {
 	if (!instance) instance = new TfLanguage;
+	if (ApplyLocalLanguagePack()) return;
 	instance->loadCachedLanguage();
 	if (IsRussianUiLanguage()) {
 		ApplyBundledRussianOverlay();
@@ -137,6 +158,7 @@ void TfLanguage::saveCachedLanguage(const QByteArray &json, const QString &langI
 }
 
 void TfLanguage::fetchLanguage(const QString &id, const QString &baseId) {
+	if (ApplyLocalLanguagePack()) return;
 	auto finalLangPackId = langMapping.contains(id) ? langMapping[id] : id;
 	_currentLangId = finalLangPackId.isEmpty() ? baseId : finalLangPackId;
 
@@ -215,7 +237,8 @@ void TfLanguage::fetchError(QNetworkReply::NetworkError e) {
 void TfLanguage::applyLanguageJson(QJsonDocument doc) {
 	const auto json = doc.object();
 	for (const QString &brokenKey : json.keys()) {
-		auto key = qsl("tf_") + brokenKey;
+		if (!json.value(brokenKey).isString()) continue;
+		auto key = brokenKey.startsWith(u"tf_"_q) ? brokenKey : qsl("tf_") + brokenKey;
 		auto val = json.value(brokenKey).toString().replace(qsl("&amp;"), qsl("&"));
 
 		if (key.endsWith("_Android")) {

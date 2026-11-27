@@ -15,6 +15,7 @@
 #include "tfc/tf_worker.h"
 #include "tfc/data/entities.h"
 #include "tfc/data/messages_storage.h"
+#include "tfc/features/archive/archive_hooks.h"
 #include "tfc/features/filters/filters_controller.h"
 #include "tfc/utils/rc_manager.h"
 #include "tfc/utils/official_resources.h"
@@ -652,12 +653,12 @@ bool isMessageSavable(const not_null<HistoryItem*> item) {
 }
 
 void processMessageDelete(not_null<HistoryItem*> item) {
-	TfMessages::snapshotEditsBeforeDelete(item);
+	TeleForge::Archive::captureBeforeDelete(item);
 	if (!isMessageSavable(item)) {
 		item->destroy();
 	} else {
 		item->setDeleted();
-		TfMessages::addDeletedMessage(item);
+		TeleForge::Archive::captureDeleted(item);
 	}
 }
 

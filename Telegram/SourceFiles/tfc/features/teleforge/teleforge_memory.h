@@ -1,5 +1,7 @@
 #pragma once
 
+#include "base/basic_types.h"
+
 #include <optional>
 #include <vector>
 
@@ -20,7 +22,7 @@ enum class MemoryScope {
 struct MemorySettings {
 	bool enabled = true;
 	bool writeEnabled = true;
-	bool aiAnswer = true;
+	bool aiAnswer = false;
 	int globalTopK = 6;
 	int chatTopK = 8;
 	int userTopK = 3;
@@ -36,6 +38,9 @@ struct MemoryEntry {
 	MemoryScope scope = MemoryScope::Global;
 	std::optional<long long> chatId;
 	std::optional<long long> userId;
+	/// Where the fact came from, when it was captured from a chat message.
+	std::optional<long long> sourcePeerId;
+	std::optional<int> sourceMessageId;
 	QString title;
 	QString summary;
 	QString details;
@@ -102,5 +107,22 @@ bool HideMemory(int id, bool hidden = true);
 void TouchMemory(int id);
 [[nodiscard]] RetrievedMemoryContext BuildMemoryContext(
 	const RetrievalRequest &request);
+
+/// Reranks the top-16 pool in place; blocking, so call it on Ai::Worker only.
+bool RerankPoolOnWorker(
+	std::vector<RetrievedMemorySnippet> &list,
+	const QString &query,
+	double decayPerDay,
+	Fn<bool()> cancelled = {});
+
+/// Snapshots memory on main, embeds and reranks on Ai::Worker, answers on main.
+void BuildMemoryContextAsync(
+	RetrievalRequest request,
+	Fn<void(RetrievedMemoryContext)> onReady);
+
+/// Snapshots on main, embeds on Ai::Worker, writes on main; a failed write is id 0.
+void UpsertMemoryAsync(
+	MemoryUpsertRequest request,
+	Fn<void(MemoryEntry)> onDone = {});
 
 } // namespace TeleForge

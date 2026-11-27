@@ -27,7 +27,7 @@ fi
 
 # Emit one "name\tssh\tport\tremote_dir\tconfig\tidentity\tenable_service" line
 # per host so bash can loop without a TOML parser of its own.
-mapfile -t HOST_LINES < <(python3 - "$HOSTS_FILE" <<'PY'
+HOST_ROWS=$(python3 - "$HOSTS_FILE" <<'PY'
 import sys
 try:
 	import tomllib
@@ -38,7 +38,7 @@ with open(sys.argv[1], "rb") as f:
 	data = tomllib.load(f)
 
 for h in data.get("host", []):
-	print("\t".join([
+	fields = [
 		h.get("name", ""),
 		h.get("ssh", ""),
 		str(h.get("port", 22)),
@@ -46,17 +46,21 @@ for h in data.get("host", []):
 		h.get("config", ""),
 		h.get("identity", ""),
 		"1" if h.get("enable_service", True) else "0",
-	]))
+	]
+	if any(any(c in field for c in "\r\n\x1f") for field in fields):
+		raise ValueError("control character in host entry")
+	print("\x1f".join(fields))
 PY
 )
 
-if [[ ${#HOST_LINES[@]} -eq 0 ]]; then
+if [[ -z "$HOST_ROWS" ]]; then
 	echo "No [[host]] entries in $HOSTS_FILE" >&2
 	exit 1
 fi
 
+mapfile -t HOST_LINES <<< "$HOST_ROWS"
 for line in "${HOST_LINES[@]}"; do
-	IFS=$'\t' read -r NAME SSH_TARGET PORT REMOTE_DIR CONFIG IDENTITY ENABLE_SERVICE <<< "$line"
+	IFS=$'\x1f' read -r NAME SSH_TARGET PORT REMOTE_DIR CONFIG IDENTITY ENABLE_SERVICE <<< "$line"
 
 	if [[ -z "$SSH_TARGET" ]]; then
 		echo "skipping host '$NAME': no ssh target" >&2

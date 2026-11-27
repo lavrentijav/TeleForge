@@ -13,9 +13,86 @@
 #include "ui/style/style_core.h"
 #include "base/algorithm.h"
 
+#include "data/data_changes.h"
+#include "data/data_peer.h"
+#include "main/main_session.h"
+#include "storage/localstorage.h"
+
+#include <QCache>
+#include <QDir>
+#include <QFile>
+#include <QImageReader>
+#include <QPainter>
 #include <QRectF>
+#include <QSaveFile>
 
 namespace TfUserpic {
+
+namespace {
+
+struct LocalAvatar {
+	QImage image;
+	Ui::PeerUserpicView view;
+};
+
+QCache<QString, LocalAvatar> &AvatarCache() {
+	static auto cache = QCache<QString, LocalAvatar>(128);
+	return cache;
+}
+
+QString AvatarDirectory() {
+	return cWorkingDir() + u"tdata/teleforge/local_avatars/"_q;
+}
+
+QString AvatarPath(not_null<const PeerData*> peer) {
+	return AvatarDirectory() + QString::number(peer->session().userId().bare)
+		+ u'_' + QString::number(peer->id.value) + u".png"_q;
+}
+
+} // namespace
+
+bool HasLocalAvatar(not_null<const PeerData*> peer) {
+	return QFile::exists(AvatarPath(peer));
+}
+
+bool SetLocalAvatar(not_null<PeerData*> peer, const QString &file) {
+	const auto path = AvatarPath(peer);
+	if (file.isEmpty()) {
+		if (QFile::exists(path) && !QFile::remove(path)) return false;
+	} else {
+		auto reader = QImageReader(file);
+		reader.setAutoTransform(true);
+		const auto size = reader.size();
+		if (size.isEmpty() || qint64(size.width()) * size.height() > 32'000'000) return false;
+		const auto image = reader.read();
+		if (image.isNull() || !QDir().mkpath(AvatarDirectory())) return false;
+		const auto side = std::min(image.width(), image.height());
+		auto square = image.copy((image.width() - side) / 2,
+			(image.height() - side) / 2, side, side);
+		if (side > 256) square = square.scaled(256, 256, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		auto output = QSaveFile(path);
+		if (!output.open(QIODevice::WriteOnly) || !square.save(&output, "PNG") || !output.commit()) return false;
+	}
+	AvatarCache().remove(path);
+	peer->session().changes().peerUpdated(peer, Data::PeerUpdate::Flag::Photo);
+	return true;
+}
+
+bool PaintLocalAvatar(not_null<const PeerData*> peer, QPainter &p,
+		QPoint position, int size, Ui::PeerUserpicShape shape) {
+	const auto path = AvatarPath(peer);
+	auto &cache = AvatarCache();
+	auto entry = cache.object(path);
+	if (!entry) {
+		entry = new LocalAvatar{ QImage(path), {} };
+		cache.insert(path, entry);
+	}
+	if (entry->image.isNull()) return false;
+	Ui::ValidateUserpicCache(entry->view, &entry->image, nullptr,
+		size * style::DevicePixelRatio(), shape);
+	p.drawImage(QRect(position, QSize(size, size)), entry->view.cached);
+	return true;
+}
 
 bool ShouldOverrideShape(Ui::PeerUserpicShape shape) {
 	using Shape = Ui::PeerUserpicShape;

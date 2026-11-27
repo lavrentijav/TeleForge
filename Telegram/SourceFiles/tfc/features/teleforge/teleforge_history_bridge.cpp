@@ -30,10 +30,13 @@ void UpsertMemoryWithLlmFactSplit(
 			r.title = fact.left(120);
 			r.summary = fact.left(4000);
 			r.factType = base.factType + QStringLiteral("_fact");
-			(void)UpsertMemory(r);
+			// Embedding of the fact is the expensive part (native llama or an
+			// HTTP call), so it must not run on the UI thread: the async write
+			// embeds on Ai::Worker and commits back on main.
+			UpsertMemoryAsync(std::move(r));
 		}
 	}, [=] {
-		(void)UpsertMemory(base);
+		UpsertMemoryAsync(base);
 	});
 }
 
@@ -118,9 +121,19 @@ std::vector<InferenceTurn> CollectInferenceTurns(
 			if (text.isEmpty()) {
 				continue;
 			}
+			// The id is part of the transcript so reply_to / set_reaction /
+			// edit_message / delete_message have a real target instead of
+			// whatever number the model would otherwise invent.
+			// Outgoing speech is the assistant's, so roles can alternate.
 			auto turn = InferenceTurn{
-				.role = QStringLiteral("user"),
-				.content = TurnLabel(item) + QStringLiteral(": ") + text,
+				.role = item->out()
+					? QStringLiteral("assistant")
+					: QStringLiteral("user"),
+				.content = TurnLabel(item)
+					+ QStringLiteral(" [#")
+					+ QString::number(item->id.bare)
+					+ QStringLiteral("]: ")
+					+ text,
 				.senderUserId = 0,
 			};
 			const auto &dataSession = item->history()->owner();
@@ -131,6 +144,7 @@ std::vector<InferenceTurn> CollectInferenceTurns(
 				turn.senderUserId = static_cast<long long>(
 					SerializePeerId(item->from()->id));
 			}
+			// Joined in BuildOpenAiStyleMessages, after sender memory is attached.
 			reversed.push_back(std::move(turn));
 		}
 	}

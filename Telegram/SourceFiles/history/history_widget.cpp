@@ -222,6 +222,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 
 #include <QtGui/QWindow>
+#include <QtSvg/QSvgRenderer>
+#include <QtCore/QHash>
 #include <QtCore/QMimeData>
 
 // AyuGram includes
@@ -233,6 +235,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "tfc/features/teleforge/teleforge_history_bridge.h"
 #include "tfc/features/teleforge/teleforge_inference.h"
 #include "tfc/features/teleforge/teleforge_memory.h"
+#include "tfc/features/teleforge/teleforge_prompt_builder.h"
+#include "tfc/features/teleforge/teleforge_tools.h"
+#include "tfc/utils/tf_text_similarity.h"
 
 #include "crl/crl.h"
 #include "data/data_peer_id.h"
@@ -258,6 +263,109 @@ constexpr auto kCommonModifiers = 0
 	| Qt::MetaModifier
 	| Qt::ControlModifier;
 const auto kPsaAboutPrefix = "cloud_lng_about_psa_";
+
+constexpr auto kEchoGuardTranscriptTexts = 8;
+constexpr auto kEchoGuardThreshold = 0.85;
+constexpr auto kAutoReplyChainLimit = 2;
+constexpr auto kTrackedAutoReplyPeers = 64;
+
+struct TeleForgeAutoReplyState {
+	QStringList sentTexts;
+	int chainLength = 0;
+};
+
+// WHY: two answering bots trade copies of one paragraph forever, so both the
+// copy and the run of automatic answers have to be refused here; the state is
+// a per-peer map because it only serves these two guards and needs no storage.
+[[nodiscard]] TeleForgeAutoReplyState &TeleForgeAutoReplyStateFor(
+		long long peerId) {
+	static auto states = QHash<long long, TeleForgeAutoReplyState>();
+	if (states.size() > kTrackedAutoReplyPeers) {
+		states.clear();
+	}
+	return states[peerId];
+}
+
+[[nodiscard]] QString TeleForgeTranscriptText(const QString &content) {
+	static const auto labelRx = QRegularExpression(
+		QStringLiteral("^[^\\[\\n]{0,64}\\[#\\d+\\]\\s*:\\s*"));
+	auto text = content;
+	text.remove(labelRx);
+	return text;
+}
+
+[[nodiscard]] bool TeleForgeIsOwnSentText(
+		long long peerId,
+		const QString &text) {
+	const auto normalized = TfTextSimilarity::Normalize(text);
+	if (normalized.isEmpty()) {
+		return false;
+	}
+	for (const auto &sent : TeleForgeAutoReplyStateFor(peerId).sentTexts) {
+		if (TfTextSimilarity::LooksRepeated(
+				normalized,
+				sent,
+				kEchoGuardThreshold)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+[[nodiscard]] bool TeleForgeReplyRepeats(
+		long long peerId,
+		const QString &text,
+		const QStringList &normalizedChatTexts) {
+	const auto normalized = TfTextSimilarity::Normalize(text);
+	if (normalized.isEmpty()) {
+		return false;
+	}
+	for (const auto &recent : normalizedChatTexts) {
+		if (TfTextSimilarity::LooksRepeated(
+				normalized,
+				recent,
+				kEchoGuardThreshold)) {
+			return true;
+		}
+	}
+	return TeleForgeIsOwnSentText(peerId, text);
+}
+
+void TeleForgeNoteReplySent(long long peerId, const QString &text) {
+	const auto normalized = TfTextSimilarity::Normalize(text);
+	auto &state = TeleForgeAutoReplyStateFor(peerId);
+	++state.chainLength;
+	if (normalized.isEmpty()) {
+		return;
+	}
+	state.sentTexts.push_back(normalized);
+	while (state.sentTexts.size() > kEchoGuardTranscriptTexts) {
+		state.sentTexts.pop_front();
+	}
+}
+
+void TeleForgeNoteHumanMessage(long long peerId) {
+	TeleForgeAutoReplyStateFor(peerId).chainLength = 0;
+}
+
+void TeleForgeNoteIncomingMessage(
+		long long peerId,
+		not_null<HistoryItem*> item) {
+	if (!item->from()
+		|| item->from()->isBot()
+		|| TeleForgeIsOwnSentText(peerId, item->originalText().text)) {
+		return;
+	}
+	TeleForgeNoteHumanMessage(peerId);
+}
+
+void TeleForgeNoteOutgoingMessage(
+		long long peerId,
+		not_null<HistoryItem*> item) {
+	if (!TeleForgeIsOwnSentText(peerId, item->originalText().text)) {
+		TeleForgeNoteHumanMessage(peerId);
+	}
+}
 
 [[nodiscard]] rpl::producer<PeerData*> ActivePeerValue(
 		not_null<Window::SessionController*> controller) {
@@ -1835,6 +1943,16 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 		}
 		return;
 	}
+	if (automatic) {
+		const auto &state = TeleForgeAutoReplyStateFor(peerTf);
+		if (state.chainLength >= kAutoReplyChainLimit) {
+			LOG(("TeleForge auto-reply: %1 automatic replies in a row, waiting "
+				"for a human message").arg(state.chainLength));
+			return;
+		}
+	} else {
+		TeleForgeNoteHumanMessage(peerTf);
+	}
 	const auto tfCore = TeleForge::LoadPersonalityCore().value_or(
 		TeleForge::DefaultPersonalityCore());
 	const auto maxTurns = std::clamp(
@@ -1850,18 +1968,22 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 		return;
 	}
 	const auto query = TeleForge::BuildRetrievalQueryFromTurns(turns, 4);
-	turns.push_back({
-		QStringLiteral("user"),
-		QStringLiteral(
-			"[TeleForge] Draft a concise reply as this account. "
-			"Match the chat language and tone. "
-			"Output only the reply body, no quotes or labels."),
-		0,
-	});
+	const auto transcriptTurns = int(turns.size());
+	auto chatTexts = QStringList();
+	for (auto i = std::max(0, transcriptTurns - kEchoGuardTranscriptTexts);
+		i != transcriptTurns;
+		++i) {
+		chatTexts.push_back(TfTextSimilarity::Normalize(
+			TeleForgeTranscriptText(turns[i].content)));
+	}
 	auto params = TeleForge::InferenceParams{
 		.peerId = peerTf,
 		.retrievalQuery = query,
 		.chronologicalTurns = std::move(turns),
+		.replyInstruction = TeleForge::Prompt::BuildReplyInstruction({
+			.emojiBudget = qRound(tfCore.weights.emojis),
+			.transcriptTurns = transcriptTurns,
+		}),
 	};
 	params.lmOptions.maxTokens = 1024;
 	params.lmOptions.temperature = 0.7;
@@ -1872,8 +1994,9 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 	const auto autoSendNow = TeleForge::LoadPersonalityCore().value_or(
 		TeleForge::DefaultPersonalityCore()).autoSendEnabled;
 	const auto weakSelf = base::make_weak(this);
+	const auto ownName = TeleForge::Tools::OwnReplyDisplayName(peerTf);
 	auto onAction = TeleForge::ToolActionExecutor();
-	if (autoSendNow) {
+	{
 		onAction = [=](const QString &name, const QJsonObject &args) -> QString {
 			const auto strong = weakSelf.get();
 			if (!strong
@@ -1884,9 +2007,18 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 				return QString();
 			}
 			if (name == u"reply_to"_q) {
-				const auto text = args.value(u"text"_q).toString().trimmed();
+				const auto text = TeleForge::Tools::SanitizeReplyText(
+					args.value(u"text"_q).toString(),
+					ownName).text;
 				if (text.isEmpty()) {
 					return QStringLiteral("Empty reply text.");
+				}
+				if (TeleForgeReplyRepeats(peerTf, text, chatTexts)) {
+					LOG(("TeleForge reply guard: reply_to repeats the chat, not "
+						"sent"));
+					return QStringLiteral(
+						"This text repeats what this chat already holds. Write "
+						"a different, shorter message, or do not answer.");
 				}
 				const auto msgId = MsgId(args.value(u"message_id"_q).toInt());
 				auto message = Api::MessageToSend(
@@ -1895,6 +2027,7 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 				message.action.replyTo = FullReplyTo{
 					.messageId = FullMsgId(strong->_peer->id, msgId),
 				};
+				TeleForgeNoteReplySent(peerTf, text);
 				strong->session().api().sendMessage(std::move(message));
 				return QStringLiteral("sent");
 			}
@@ -1930,7 +2063,9 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 				return QStringLiteral("ok");
 			}
 			if (name == u"edit_message"_q) {
-				const auto text = args.value(u"text"_q).toString();
+				const auto text = TeleForge::Tools::SanitizeReplyText(
+					args.value(u"text"_q).toString(),
+					ownName).text;
 				if (text.isEmpty()) {
 					return QStringLiteral("empty text");
 				}
@@ -2025,12 +2160,38 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 				return;
 			}
 			if (!outcome.shouldReply) {
-				if (!automatic) {
+				if (!automatic && !outcome.acted) {
 					controller()->showToast(u"TeleForge: no reply."_q);
 				}
 				return;
 			}
-			if (outcome.parts.isEmpty()) {
+			// The ladder and reply_to paths reach here with raw model text.
+			auto parts = QStringList();
+			auto repeats = 0;
+			for (const auto &part : outcome.parts) {
+				const auto text = TeleForge::Tools::SanitizeReplyText(
+					part,
+					ownName).text;
+				if (text.isEmpty()) {
+					continue;
+				}
+				if (TeleForgeReplyRepeats(peerTf, text, chatTexts)) {
+					++repeats;
+					continue;
+				}
+				parts.push_back(text);
+			}
+			if (parts.isEmpty()) {
+				if (repeats > 0) {
+					LOG(("TeleForge reply guard: %1 repeated part(s) dropped, "
+						"nothing sent").arg(repeats));
+					if (!automatic) {
+						controller()->showToast(
+							u"TeleForge: the reply repeats this chat, nothing "
+							u"sent."_q);
+					}
+					return;
+				}
 				if (!automatic) {
 					controller()->showToast(u"TeleForge: empty reply."_q);
 				}
@@ -2043,7 +2204,7 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 			if (!autoSend || !sameChat) {
 				// In automatic mode without auto-send we still surface the
 				// draft so the user can review it, but stay quiet otherwise.
-				supportInsertText(outcome.parts.join(QChar(10)).trimmed());
+				supportInsertText(parts.join(QChar(10)).trimmed());
 				if (!automatic) {
 					controller()->showToast((autoSend && !sameChat)
 						? u"TeleForge: chat changed, inserted as draft."_q
@@ -2051,13 +2212,10 @@ void HistoryWidget::teleForgeSuggestReply(bool automatic) {
 				}
 				return;
 			}
-			for (const auto &part : outcome.parts) {
-				const auto text = part.trimmed();
-				if (text.isEmpty()) {
-					continue;
-				}
+			for (const auto &part : parts) {
 				auto message = Api::MessageToSend(Api::SendAction(_history));
-				message.textWithTags = { text, TextWithTags::Tags() };
+				message.textWithTags = { part, TextWithTags::Tags() };
+				TeleForgeNoteReplySent(peerTf, part);
 				session().api().sendMessage(std::move(message));
 			}
 			controller()->showToast(u"TeleForge: sent."_q);
@@ -4993,6 +5151,15 @@ void HistoryWidget::newItemAdded(not_null<HistoryItem*> item) {
 		|| item->isScheduled()) {
 		return;
 	}
+	if (_peer && !item->isService()) {
+		const auto peerTf = static_cast<long long>(
+			SerializePeerId(_peer->id));
+		if (item->out()) {
+			TeleForgeNoteOutgoingMessage(peerTf, item);
+		} else if (!item->isLocal()) {
+			TeleForgeNoteIncomingMessage(peerTf, item);
+		}
+	}
 	if (!item->out() && !item->isLocal()) {
 		TeleForge::MaybeIngestHistoryItem(item);
 		// Per-chat AI auto-answer: when enabled, every incoming message is fed
@@ -5002,7 +5169,7 @@ void HistoryWidget::newItemAdded(not_null<HistoryItem*> item) {
 			&& _peer
 			&& TeleForge::LoadMemorySettings(
 				static_cast<long long>(SerializePeerId(_peer->id))).aiAnswer) {
-			teleForgeSuggestReply(true);
+			crl::on_main(this, [=] { teleForgeSuggestReply(true); });
 		}
 	}
 	if (item->isSponsored()) {
@@ -6397,6 +6564,7 @@ void HistoryWidget::sendTextWithTags(
 	// Just a flag not to drop reply info if we're not sending anything.
 	_justMarkingAsRead = !hasText
 		&& message.webPage.url.isEmpty();
+	const auto outgoingText = message.textWithTags.text;
 	session().api().sendMessage(std::move(message), nextLocalMessageId);
 	_justMarkingAsRead = false;
 
@@ -6407,7 +6575,7 @@ void HistoryWidget::sendTextWithTags(
 		TeleForge::IngestOutgoingChatText(
 			peerTf,
 			selfTf,
-			message.textWithTags.text);
+			outgoingText);
 	}
 
 	clearFieldText();
@@ -10075,6 +10243,15 @@ void HistoryWidget::setupGhostOnlineBar() {
 		_topDelta = 0;
 	}, _ghostOnlineBar->lifetime());
 
+	TfSettings::ghost(&controller()->session()).ghostModeActiveValue(
+	) | rpl::on_next([=](bool) {
+		update();
+		_scroll->update();
+		if (_list) {
+			_list->update();
+		}
+	}, _ghostOnlineBar->lifetime());
+
 	orderWidgets();
 }
 
@@ -12059,11 +12236,39 @@ void HistoryWidget::paintEvent(QPaintEvent *e) {
 		updateListSize();
 	}
 
-	Window::SectionWidget::PaintBackground(
-		controller(),
-		controller()->currentChatTheme(),
-		this,
-		e->rect());
+	if (_history && TfSettings::ghost(&controller()->session()).isGhostModeActive()) {
+		auto p = QPainter(this);
+		p.fillRect(e->rect(), st::windowBg);
+		p.fillRect(e->rect(), QColor(0, 0, 0, 128));
+		p.setOpacity(0.18);
+		p.setRenderHint(QPainter::Antialiasing);
+		static auto icon = QSvgRenderer(u":/gui/icons/teleforge/ghost_background.svg"_q);
+		const auto size = icon.defaultSize();
+		constexpr auto kTile = 260;
+		const auto drawGhost = [&](int x, int y, qreal scale, int angle) {
+			p.save();
+			p.translate(x, y);
+			p.rotate(angle);
+			p.scale(scale, scale);
+			p.translate(-size.width() / 2., -size.height() / 2.);
+			icon.render(&p, QRectF(QPointF(), size));
+			p.restore();
+		};
+		for (auto y = 0; y < height(); y += kTile) {
+			for (auto x = 0; x < width(); x += kTile) {
+				drawGhost(x + 45, y + 45, 1.4, -20);
+				drawGhost(x + 180, y + 75, 2.1, 18);
+				drawGhost(x + 100, y + 175, 1.1, 15);
+				drawGhost(x + 220, y + 220, 1.7, -15);
+			}
+		}
+	} else {
+		Window::SectionWidget::PaintBackground(
+			controller(),
+			controller()->currentChatTheme(),
+			this,
+			e->rect());
+	}
 
 	Painter p(this);
 	const auto clip = e->rect();

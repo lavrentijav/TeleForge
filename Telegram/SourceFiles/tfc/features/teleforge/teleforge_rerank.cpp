@@ -1,6 +1,7 @@
 #include "tfc/features/teleforge/teleforge_rerank.h"
 
 #include "tfc/features/teleforge/teleforge_llama_runtime.h"
+#include "tfc/features/teleforge/teleforge_openai_models.h"
 #include "tfc/features/teleforge/teleforge_paths.h"
 
 #include "logs.h"
@@ -154,18 +155,19 @@ auto g_config = RerankRuntimeConfig{};
 	return v;
 }
 
-[[nodiscard]] std::optional<std::vector<float>> HttpRerankScoresOpenAiEmbeddings(
+[[nodiscard]] std::optional<std::vector<float>> EmbeddingBatchScores(
 		const QString &query,
 		const QStringList &documents,
 		const RerankRuntimeConfig &config) {
 	if (documents.isEmpty()) {
 		return std::vector<float>();
 	}
-	const auto base = QUrl(config.endpointUrl.trimmed());
-	if (!base.isValid() || base.scheme().isEmpty()) {
+	const auto embedUrl = QUrl(OpenAiEndpointUrl(
+		config.endpointUrl,
+		u"embeddings"_q));
+	if (!embedUrl.isValid() || embedUrl.scheme().isEmpty()) {
 		return std::nullopt;
 	}
-	const auto embedUrl = base.resolved(QUrl(QStringLiteral("v1/embeddings")));
 
 	auto inputs = QJsonArray();
 	inputs.push_back(query);
@@ -181,7 +183,8 @@ auto g_config = RerankRuntimeConfig{};
 
 	auto request = QNetworkRequest(embedUrl);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-	request.setTransferTimeout(5000);
+	// Rerank is best effort: a slow endpoint must not hold the caller for long.
+	request.setTransferTimeout(2500);
 	if (!config.apiKey.trimmed().isEmpty()) {
 		request.setRawHeader(
 			"Authorization",
@@ -247,6 +250,27 @@ auto g_config = RerankRuntimeConfig{};
 	return out;
 }
 
+[[nodiscard]] std::optional<std::vector<float>> HttpRerankScoresOpenAiEmbeddings(
+		const QString &query,
+		const QStringList &documents,
+		const RerankRuntimeConfig &config) {
+	// WHY: the endpoint tokenises and logs every input, so one unbounded batch
+	// is what put whole chat digests into the embedding request; keep each
+	// request at kMaxEmbeddingBatchDocuments documents and concatenate.
+	auto out = std::vector<float>();
+	out.reserve(documents.size());
+	for (auto from = 0; from < int(documents.size()); ) {
+		const auto chunk = documents.mid(from, kMaxEmbeddingBatchDocuments);
+		const auto scores = EmbeddingBatchScores(query, chunk, config);
+		if (!scores) {
+			return std::nullopt;
+		}
+		out.insert(out.end(), scores->begin(), scores->end());
+		from += int(chunk.size());
+	}
+	return out;
+}
+
 [[nodiscard]] std::optional<std::vector<float>> RerankScoresNativeEmbeddings(
 		const QString &query,
 		const QStringList &documents) {
@@ -292,7 +316,7 @@ std::optional<std::vector<float>> HttpRerankScores(
 	if (config.endpointUrl.trimmed().isEmpty()) {
 		return std::nullopt;
 	}
-	const auto url = QUrl(config.endpointUrl.trimmed());
+	const auto url = QUrl(CanonicalOpenAiEndpointUrl(config.endpointUrl));
 	if (!url.isValid() || url.scheme().isEmpty()) {
 		return std::nullopt;
 	}

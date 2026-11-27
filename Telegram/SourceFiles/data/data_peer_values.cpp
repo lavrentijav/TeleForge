@@ -535,9 +535,6 @@ QString OnlineText(not_null<UserData*> user, TimeId now) {
 	if (const auto special = OnlineTextSpecial(user)) {
 		return *special;
 	}
-	if (const auto spy = TeleForge::Spy::spyOnlineText(user, now)) {
-		return *spy;
-	}
 	return OnlineText(user->lastseen(), now);
 }
 
@@ -545,9 +542,7 @@ QString OnlineTextFull(not_null<UserData*> user, TimeId now) {
 	if (const auto special = OnlineTextSpecial(user)) {
 		return *special;
 	}
-	if (const auto spy = TeleForge::Spy::spyOnlineText(user, now)) {
-		return *spy;
-	} else if (const auto common = OnlineTextCommon(user->lastseen(), now)) {
+	if (const auto common = OnlineTextCommon(user->lastseen(), now)) {
 		return *common;
 	}
 	const auto &settings = TfSettings::getInstance();

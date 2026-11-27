@@ -2,6 +2,7 @@
 
 #include "info/profile/info_tf_peer_archive_panel.h"
 
+#include "tfc/features/spy/exact_presence.h"
 #include "tfc/features/teleforge/tf_archive_userpics_box.h"
 #include "tfc/ui/settings/settings_tf_utils.h"
 #include "tfc/features/teleforge/tf_peer_archive.h"
@@ -10,6 +11,7 @@
 #include "data/data_peer_id.h"
 #include "data/data_user.h"
 #include "info/info_controller.h"
+#include "main/main_session.h"
 #include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
@@ -20,8 +22,10 @@
 #include "styles/style_layers.h"
 #include "styles/style_settings.h"
 
+#include <QDateTime>
 #include <QFile>
 #include <QGuiApplication>
+#include <QLocale>
 
 namespace Info::Profile {
 namespace {
@@ -140,6 +144,50 @@ object_ptr<Ui::RpWidget> SetupPeerArchivePanel(
 
 	Ui::AddSkip(inner);
 
+	const auto presence = inner->add(
+		object_ptr<Ui::FlatLabel>(
+			inner,
+			rpl::single(u"Последнее точное наблюдение: загрузка…"_q),
+			st::boxLabel),
+		st::boxRowPadding);
+	const auto accountId = peer->session().userId().bare;
+	const auto userId = peerToUser(user->id).bare;
+	TeleForge::Spy::ReadLatestExactPresence(
+		accountId,
+		userId,
+		presence,
+		[=](TeleForge::Spy::ExactPresenceReadResult result) {
+			if (!result.error.empty()) {
+				presence->setText(u"Последнее точное наблюдение: не удалось прочитать."_q);
+				return;
+			}
+			if (!result.observation) {
+				presence->setText(u"Последнее точное наблюдение: данных нет."_q);
+				return;
+			}
+			const auto &observation = *result.observation;
+			if (observation.accountId != std::int64_t(accountId)
+				|| observation.userId != std::int64_t(userId)) {
+				presence->setText(u"Последнее точное наблюдение: ошибка данных."_q);
+				return;
+			}
+			const auto format = [](std::int64_t timestamp) {
+				const auto local = QDateTime::fromSecsSinceEpoch(timestamp).toLocalTime();
+				return QLocale().toString(local.date(), QLocale::ShortFormat)
+					+ u" "_q + local.time().toString(u"HH:mm:ss"_q)
+					+ u" (местное время)"_q;
+			};
+			const auto text = observation.online
+				? u"Последнее точное наблюдение: онлайн наблюдался %1."_q
+					.arg(format(observation.observedAt))
+				: u"Последнее точное наблюдение: сервер сообщил offline %1; "
+					u"последний онлайн по данным сервера — %2."_q
+					.arg(format(observation.observedAt), format(observation.lastOnline));
+			presence->setText(result.fromPending
+				? (text + u" На момент чтения запись ожидала сохранения."_q)
+				: text);
+		});
+
 	AddCollapsibleSection(inner, u"Сводка"_q, false, [&](
 			not_null<Ui::VerticalLayout*> section) {
 		const auto firstContext = [&] {
@@ -216,16 +264,16 @@ object_ptr<Ui::RpWidget> SetupPeerArchivePanel(
 		bios.size() ? u"О себе, %1"_q.arg(bios.size()) : u"О себе"_q,
 		bios);
 
-	const auto currentPhotoId = static_cast<long long>(user->userpicPhotoId());
+
 	auto existingUserpics = std::vector<TeleForge::PeerArchive::UserpicEntry>();
 	existingUserpics.reserve(snapshot.userpics.size());
 	for (const auto &entry : snapshot.userpics) {
 		auto copy = entry;
 		copy.fileMissing = !QFile::exists(entry.localPath);
-		copy.removed = currentPhotoId && entry.photoId != currentPhotoId;
+
 		existingUserpics.push_back(copy);
 	}
-	if (!existingUserpics.empty()) {
+	{
 		const auto viewBtn = inner->add(object_ptr<Ui::SettingsButton>(
 			inner,
 			rpl::single(u"Аватары (%1) — Просмотреть"_q.arg(existingUserpics.size())),
@@ -233,6 +281,7 @@ object_ptr<Ui::RpWidget> SetupPeerArchivePanel(
 		viewBtn->addClickHandler([=] {
 			TeleForge::PeerArchive::ShowArchiveUserpicsBox(
 				session,
+				user,
 				existingUserpics);
 		});
 	}
