@@ -828,11 +828,13 @@ void ApiWrap::startExport(
 	_startProcess = std::make_unique<StartProcess>();
 	_startProcess->done = std::move(done);
 
-	LOG((u"Export Info: Session start, types %1, media %2, from %3, till %4."_q
+	_plainMessages = settings.onlySinglePeer();
+	LOG((u"Export Info: Session start, types %1, media %2, from %3, till %4%5."_q
 		).arg(settings.types.value()
 		).arg(settings.media.types.value()
 		).arg(settings.singlePeerFrom
-		).arg(settings.singlePeerTill));
+		).arg(settings.singlePeerTill
+		).arg(_plainMessages ? u", plain history"_q : QString()));
 
 	using Step = StartProcess::Step;
 	if (_settings->types & Settings::Type::Userpics) {
@@ -2456,6 +2458,47 @@ void ApiWrap::requestChatMessages(
 		}
 		return true;
 	};
+	const auto plainFailHandler = [=](const MTP::Error &e) {
+		if (!failHandler(e)) {
+			error(e);
+		}
+	};
+	if (_plainMessages) {
+		// A regular client request path: no takeout session, no export DC
+		// and no message range, exactly like scrolling the chat in the app.
+		if (_chatProcess->info.onlyMyMessages) {
+			_mtp.request(MTPmessages_Search(
+				MTP_flags(MTPmessages_Search::Flag::f_from_id),
+				realPeerInput,
+				MTP_string(), // query
+				outgoingInput,
+				MTPInputPeer(), // saved_peer_id
+				MTPVector<MTPReaction>(), // saved_reaction
+				MTPint(), // top_msg_id
+				MTP_inputMessagesFilterEmpty(),
+				MTP_int(0), // min_date
+				MTP_int(0), // max_date
+				MTP_int(offsetId),
+				MTP_int(addOffset),
+				MTP_int(limit),
+				MTP_int(0), // max_id
+				MTP_int(0), // min_id
+				MTP_long(0) // hash
+			)).fail(plainFailHandler).done(doneHandler).send();
+		} else {
+			_mtp.request(MTPmessages_GetHistory(
+				realPeerInput,
+				MTP_int(offsetId),
+				MTP_int(0), // offset_date
+				MTP_int(addOffset),
+				MTP_int(limit),
+				MTP_int(0), // max_id
+				MTP_int(0), // min_id
+				MTP_long(0)  // hash
+			)).fail(plainFailHandler).done(doneHandler).send();
+		}
+		return;
+	}
 	if (_chatProcess->info.onlyMyMessages) {
 		splitRequest(realSplitIndex, MTPmessages_Search(
 			MTP_flags(MTPmessages_Search::Flag::f_from_id),

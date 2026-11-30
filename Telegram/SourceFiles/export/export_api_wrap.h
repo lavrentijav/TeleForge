@@ -334,6 +334,12 @@ private:
 
 	MTP::ConcurrentSender _mtp;
 	std::optional<uint64> _takeoutId;
+
+	// Explicit one-chat exports read history with the same requests a regular
+	// client uses, because takeout may answer with an empty history for peers
+	// that are readable in the app.
+	bool _plainMessages = false;
+
 	std::optional<UserId> _selfId;
 	Output::Stats *_stats = nullptr;
 
