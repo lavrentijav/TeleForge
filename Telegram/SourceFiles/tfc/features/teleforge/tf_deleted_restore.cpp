@@ -101,6 +101,9 @@ void RestoreOne(
 
 // A chat switch must not re-read the stored rows when nothing new was saved:
 // the SELECT below pulls up to deletedRestoreLimit() rows with all their columns.
+// The map only contains peers that were scanned in this process: the revision
+// counter starts at zero after a restart, so a missing entry must not be read
+// as "already scanned with revision 0".
 [[nodiscard]] auto &ScannedRevision() {
 	static auto value = std::map<PeerId, unsigned long long>();
 	return value;
@@ -117,11 +120,15 @@ void restoreForHistory(not_null<History*> history) {
 		return;
 	}
 	const auto revision = TfDatabase::deletedMessagesRevision();
-	if (ScannedRevision()[peer->id] == revision) {
+	const auto scanned = ScannedRevision().find(peer->id);
+	if (scanned != end(ScannedRevision()) && scanned->second == revision) {
 		return;
 	}
 	ScannedRevision()[peer->id] = revision;
 	auto stored = TfMessages::getDeletedMessages(peer, 0, 0, 0, limit);
+	LOG((u"TeleForge: deleted restore scan for chat %1, rows %2."_q
+		).arg(peer->id.value
+		).arg(int(stored.size())));
 	if (stored.empty()) {
 		return;
 	}
