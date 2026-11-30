@@ -772,13 +772,9 @@ bool PeerData::canEditMessagesIndefinitely() const {
 }
 
 bool PeerData::canExportChatHistory() const {
-	if (isRepliesChat() || isVerifyCodes() || !allowsForwarding()) {
-		return false;
-	} else if (const auto channel = asChannel()) {
-		return channel->amIn()
-			|| (channel->isPublic() && !channel->invitePeekExpires());
-	}
-	return true;
+	// History export is separate from forwarding; the export API decides
+	// whether this account can actually read the requested history.
+	return !isRepliesChat() && !isVerifyCodes();
 }
 
 bool PeerData::autoTranslation() const {
