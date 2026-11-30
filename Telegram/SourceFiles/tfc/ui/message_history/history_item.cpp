@@ -98,6 +98,9 @@ void GenerateItems(
 		if (!sourceMessage.postAuthor.empty()) {
 			flags |= MessageFlag::HasPostAuthor;
 		}
+		if (TfMessageIsPost(sourceMessage.flags)) {
+			flags |= MessageFlag::Post;
+		}
 
 		auto text = Ui::Text::WithEntities(QString::fromStdString(sourceMessage.text));
 		const auto entities = TfMapper::deserializeTextWithEntities(sourceMessage.textEntities);

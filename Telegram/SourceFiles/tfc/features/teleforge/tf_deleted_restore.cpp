@@ -83,6 +83,11 @@ void RestoreOne(
 	if (!stored.postAuthor.empty()) {
 		flags |= MessageFlag::HasPostAuthor;
 	}
+	// A channel post is rendered without the author userpic column; restored
+	// copies must keep that, otherwise they reserve empty space on the left.
+	if (TfMessageIsPost(stored.flags)) {
+		flags |= MessageFlag::Post;
+	}
 
 	// addNewLocalMessage() appends to the bottom of the chat; a restored
 	// deletion has to land at the point it was originally sent, so the item is

@@ -67,8 +67,16 @@ class EditedMessage : public TfMessageBase
 /// Kept in sync with TfMapper::mapItemFlagsToMTPFlags.
 inline constexpr auto kTfMessageFlagOut = 0x2;
 
+/// Bit of TfMessageBase::flags that marks a channel post.
+/// Kept in sync with TfMapper::mapItemFlagsToMTPFlags.
+inline constexpr auto kTfMessageFlagPost = 0x4000;
+
 [[nodiscard]] inline bool TfMessageIsOut(int flags) {
 	return (flags & kTfMessageFlagOut) != 0;
+}
+
+[[nodiscard]] inline bool TfMessageIsPost(int flags) {
+	return (flags & kTfMessageFlagPost) != 0;
 }
 
 class DeletedDialog
