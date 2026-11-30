@@ -1091,7 +1091,7 @@ void Filler::addExportChat() {
 	}
 	const auto peer = _peer;
 	const auto navigation = _controller;
-	if (const auto topic = _thread->asTopic()) {
+	if (const auto topic = (_thread ? _thread->asTopic() : nullptr)) {
 		const auto topicRootId = topic->rootId();
 		_addAction(
 			tr::lng_profile_export_topic(tr::now),
@@ -2232,8 +2232,7 @@ void PeerMenuExportChat(
 		not_null<Window::SessionController*> controller,
 		not_null<PeerData*> peer) {
 	base::call_delayed(st::defaultPopupMenu.showDuration, [=] {
-		if (const auto channel = peer->asChannel();
-			channel && !channel->amIn()) {
+		if (!peer->canExportChatHistory()) {
 			controller->showToast(tr::lng_cant_do_this(tr::now));
 			return;
 		}
