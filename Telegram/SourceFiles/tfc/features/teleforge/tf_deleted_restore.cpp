@@ -82,9 +82,12 @@ void RestoreOne(
 
 	// addNewLocalMessage() appends to the bottom of the chat; a restored
 	// deletion has to land at the point it was originally sent, so the item is
-	// created directly and placed by date instead.
+	// created directly and placed by date instead. The id has to come from the
+	// client message range: such items are registered as client-side messages
+	// and re-inserted by History::checkLocalMessages() every time the chat
+	// history is reloaded, so the restored copy survives a restart.
 	const auto item = history->makeMessage({
-		.id = history->nextNonHistoryEntryId(),
+		.id = history->session().data().nextLocalMessageId(),
 		.flags = flags,
 		.from = author ? author->id : PeerId(0),
 		.date = stored.date ? stored.date : stored.entityCreateDate,
