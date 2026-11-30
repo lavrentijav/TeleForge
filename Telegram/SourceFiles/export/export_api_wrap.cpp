@@ -607,6 +607,10 @@ struct ApiWrap::ChatProcess : AbstractMessagesProcess {
 
 	int localSplitIndex = 0;
 	int32 largestIdPlusOne = 1;
+
+	// Some peers return an empty page for a request wrapped in a message
+	// range, so the first empty answer is retried without the wrapper.
+	bool ignoreSplitRanges = false;
 };
 
 struct ApiWrap::TopicProcess : AbstractMessagesProcess {
@@ -960,6 +964,11 @@ void ApiWrap::requestSplitRanges() {
 			_splits.push_back(MTP_messageRange(
 				MTP_int(1),
 				MTP_int(std::numeric_limits<int>::max())));
+		}
+		for (const auto &split : _splits) {
+			LOG((u"Export Info: Split range %1..%2."_q
+				).arg(split.c_messageRange().vmin_id().v
+				).arg(split.c_messageRange().vmax_id().v));
 		}
 		_startProcess->splitIndex = useOnlyLastSplit()
 			? (_splits.size() - 1)
@@ -1852,6 +1861,18 @@ namespace {
 	});
 }
 
+[[nodiscard]] QString MessagesPageName(const MTPmessages_Messages &data) {
+	return data.match(
+	[](const MTPDmessages_messages &) { return u"messages"_q; },
+	[](const MTPDmessages_messagesSlice &) { return u"messagesSlice"_q; },
+	[](const MTPDmessages_channelMessages &) {
+		return u"channelMessages"_q;
+	},
+	[](const MTPDmessages_messagesNotModified &) {
+		return u"messagesNotModified"_q;
+	});
+}
+
 } // namespace
 
 void ApiWrap::requestMessagesCount(int localSplitIndex) {
@@ -1896,11 +1917,24 @@ void ApiWrap::requestMessagesCount(int localSplitIndex) {
 		const auto date = ProbedMessageDate(result);
 		const auto from = _settings->singlePeerFrom;
 		const auto skipSplit = date && (from > 0) && (*date <= from);
-		LOG((u"Export Info: Split %1, count %2, first date %3, from %4."_q
+		LOG((u"Export Info: Split %1, count %2, first date %3, from %4, "
+			"page %5%6."_q
 			).arg(splitIndex
 			).arg(count
 			).arg(date.value_or(0)
-			).arg(from));
+			).arg(from
+			).arg(MessagesPageName(result)
+			).arg(_chatProcess->ignoreSplitRanges
+				? u", without range"_q
+				: QString()));
+		if (!count && !_chatProcess->ignoreSplitRanges) {
+			// An empty page may mean the message range doesn't match this
+			// peer, so ask once more without the range wrapper.
+			_chatProcess->ignoreSplitRanges = true;
+			LOG(("Export Info: Empty probe, retrying without split range."));
+			requestMessagesCount(localSplitIndex);
+			return;
+		}
 		if (skipSplit) {
 			// No messages from the requested range, skip this split.
 			LOG(("Export Info: Split skipped, first date is not after from."));
@@ -2348,6 +2382,16 @@ void ApiWrap::requestMessagesSlice() {
 			if constexpr (MTPDmessages_messages::Is<decltype(data)>()) {
 				_chatProcess->lastSlice = true;
 			}
+			if (data.vmessages().v.isEmpty()
+				&& _chatProcess->largestIdPlusOne == 1
+				&& !_chatProcess->ignoreSplitRanges) {
+				_chatProcess->ignoreSplitRanges = true;
+				_chatProcess->lastSlice = false;
+				LOG(("Export Info: Empty first slice, "
+					"retrying without split range."));
+				requestMessagesSlice();
+				return;
+			}
 			startMessagesSlice(Data::ParseMessagesSlice(
 				_chatProcess->context,
 				data.vmessages(),
@@ -2430,6 +2474,17 @@ void ApiWrap::requestChatMessages(
 			MTP_int(0), // max_id
 			MTP_int(0), // min_id
 			MTP_long(0) // hash
+		)).fail(failHandler).done(doneHandler).send();
+	} else if (_chatProcess->ignoreSplitRanges) {
+		mainRequest(MTPmessages_GetHistory(
+			realPeerInput,
+			MTP_int(offsetId),
+			MTP_int(0), // offset_date
+			MTP_int(addOffset),
+			MTP_int(limit),
+			MTP_int(0), // max_id
+			MTP_int(0), // min_id
+			MTP_long(0)  // hash
 		)).fail(failHandler).done(doneHandler).send();
 	} else {
 		splitRequest(realSplitIndex, MTPmessages_GetHistory(
