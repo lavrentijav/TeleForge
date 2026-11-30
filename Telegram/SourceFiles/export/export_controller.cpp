@@ -14,6 +14,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/output/export_output_result.h"
 #include "export/output/export_output_stats.h"
 #include "mtproto/mtp_instance.h"
+#include "storage/storage_folder_archive.h"
+
+#include <QtCore/QJsonObject>
+
+#include "tfc/data/tf_database.h"
+
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <limits>
 
 namespace Export {
 namespace {
@@ -88,6 +98,9 @@ private:
 	void exportSessions();
 	void exportOtherData();
 	void exportDialogs();
+	bool prepareDeleted(const Data::DialogInfo &info, int32 topicId = 0);
+	bool writeMessages(Data::MessagesSlice &&slice);
+	bool flushDeleted();
 	void exportNextDialog();
 	void exportTopic();
 
@@ -147,6 +160,7 @@ private:
 	std::unique_ptr<Output::AbstractWriter> _writer;
 	std::vector<Step> _steps;
 	int _stepIndex = -1;
+	std::map<int32, Data::Message> _deleted;
 
 	int32 _topicRootId = 0;
 	uint64 _topicPeerId = 0;
@@ -303,6 +317,7 @@ void ControllerObject::startExport(
 	_settings.singleTopicRootId = _topicRootId;
 	_settings.singleTopicPeerId = _topicPeerId;
 
+	_settings.forceSubPath |= _settings.packageAsZip;
 	_settings.path = Output::NormalizePath(_settings);
 	_writer = Output::CreateWriter(_settings.format);
 	fillExportSteps();
@@ -584,12 +599,94 @@ void ControllerObject::exportDialogs() {
 	exportNextDialog();
 }
 
+bool ControllerObject::prepareDeleted(const Data::DialogInfo &info, int32 topicId) {
+	_deleted.clear();
+	if (!_settings.includeDeleted || !_settings.onlySinglePeer()
+		|| !_environment.archiveAccountId || !info.peerId) {
+		return true;
+	}
+	const auto load = [&](PeerId peer, bool migrated) {
+		const auto bare = TfId(peer.value & PeerId::kChatTypeMask);
+		const auto rows = TfDatabase::readDeletedForExport(
+			_environment.archiveDatabasePath.toStdString(),
+			_environment.archiveAccountId, peerIsUser(peer) ? bare : -bare, topicId);
+		auto latest = std::map<int32, const TfMessageBase*>();
+		for (const auto &row : rows) {
+			if (row.messageId <= 0) continue;
+			const auto [it, inserted] = latest.emplace(row.messageId, &row);
+			if (!inserted && it->second->fakeId < row.fakeId) it->second = &row;
+		}
+		auto slice = Data::MessagesSlice();
+		for (const auto &[id, row] : latest) {
+			auto message = Data::Message();
+			message.id = id;
+			message.peerId = peer;
+			message.selfId = peerFromUser(UserId(_environment.archiveAccountId));
+			message.date = row->date ? row->date : row->entityCreateDate;
+			if (Data::SkipMessageByDate(message, _settings)) continue;
+			message.fromId = (row->fromId == bare && !peerIsUser(peer))
+				? peer
+				: (row->fromId > 0 ? peerFromUser(UserId(row->fromId)) : PeerId());
+			message.signature = QByteArray::fromStdString(row->postAuthor);
+			message.replyToMsgId = row->replyMessageId;
+			message.text.push_back({ Data::TextPart::Type::Text,
+				QByteArray::fromStdString(row->text) });
+			message.deleted = true;
+			slice.list.push_back(std::move(message));
+		}
+		if (migrated) slice = Data::AdjustMigrateMessageIds(std::move(slice));
+		for (auto &message : slice.list) _deleted.emplace(message.id, std::move(message));
+	};
+	try {
+		if (!topicId && info.migratedFromInput.type() == mtpc_inputPeerChat) {
+			load(peerFromChat(ChatId(info.migratedFromInput.c_inputPeerChat().vchat_id().v)), true);
+		}
+		load(info.peerId, false);
+	} catch (const std::exception &error) {
+		LOG(("Export Error: Could not read locally archived deletions: %1").arg(error.what()));
+		ioError(_settings.path);
+		return false;
+	}
+	return true;
+}
+
+bool ControllerObject::writeMessages(Data::MessagesSlice &&slice) {
+	if (slice.list.empty()) return true;
+	if (!_deleted.empty()) {
+		auto lastId = slice.list.front().id;
+		for (const auto &message : slice.list) {
+			_deleted.erase(message.id);
+			lastId = std::max(lastId, message.id);
+		}
+		while (!_deleted.empty() && _deleted.begin()->first <= lastId) {
+			slice.list.push_back(std::move(_deleted.begin()->second));
+			_deleted.erase(_deleted.begin());
+		}
+		std::stable_sort(slice.list.begin(), slice.list.end(), [](const auto &a, const auto &b) {
+			return a.id < b.id;
+		});
+	}
+	return !ioCatchError(_writer->writeDialogSlice(slice));
+}
+
+bool ControllerObject::flushDeleted() {
+	while (!_deleted.empty()) {
+		auto slice = Data::MessagesSlice();
+		while (!_deleted.empty() && slice.list.size() < 256) {
+			slice.list.push_back(std::move(_deleted.begin()->second));
+			_deleted.erase(_deleted.begin());
+		}
+		if (ioCatchError(_writer->writeDialogSlice(slice))) return false;
+	}
+	return true;
+}
+
 void ControllerObject::exportNextDialog() {
 	const auto index = ++_dialogIndex;
 	const auto info = _dialogsInfo.item(index);
 	if (info) {
 		_api.requestMessages(*info, [=](const Data::DialogInfo &info) {
-			if (ioCatchError(_writer->writeDialogStart(info))) {
+			if (!prepareDeleted(info) || ioCatchError(_writer->writeDialogStart(info))) {
 				return false;
 			}
 			_messagesWritten = 0;
@@ -602,14 +699,15 @@ void ControllerObject::exportNextDialog() {
 			setState(stateDialogs(progress));
 			return true;
 		}, [=](Data::MessagesSlice &&result) {
-			if (ioCatchError(_writer->writeDialogSlice(result))) {
+			const auto count = result.list.size();
+			if (!writeMessages(std::move(result))) {
 				return false;
 			}
-			_messagesWritten += result.list.size();
+			_messagesWritten += count;
 			setState(stateDialogs(DownloadProgress()));
 			return true;
 		}, [=] {
-			if (ioCatchError(_writer->writeDialogEnd())) {
+			if (!flushDeleted() || ioCatchError(_writer->writeDialogEnd())) {
 				return;
 			}
 			exportNextDialog();
@@ -768,7 +866,8 @@ void ControllerObject::exportTopic() {
 	topicInfo.peerId = PeerId(_topicPeerId);
 	topicInfo.relativePath = QString();
 
-	if (ioCatchError(_writer->writeDialogStart(topicInfo))) {
+	if (!prepareDeleted(topicInfo, _topicRootId)
+		|| ioCatchError(_writer->writeDialogStart(topicInfo))) {
 		return;
 	}
 
@@ -787,15 +886,16 @@ void ControllerObject::exportTopic() {
 			return true;
 		},
 		[=](Data::MessagesSlice &&slice) {
-			if (ioCatchError(_writer->writeDialogSlice(slice))) {
+			const auto count = slice.list.size();
+			if (!writeMessages(std::move(slice))) {
 				return false;
 			}
-			_messagesWritten += slice.list.size();
+			_messagesWritten += count;
 			setState(stateTopic(DownloadProgress()));
 			return true;
 		},
 		[=] {
-			if (ioCatchError(_writer->writeDialogEnd())) {
+			if (!flushDeleted() || ioCatchError(_writer->writeDialogEnd())) {
 				return;
 			}
 			if (ioCatchError(_writer->finish())) {
@@ -827,8 +927,27 @@ ProcessingState ControllerObject::stateTopic(
 }
 
 void ControllerObject::setFinishedState() {
+	auto path = _writer->mainFilePath();
+	if (_settings.packageAsZip) {
+		const auto folder = QDir::cleanPath(_settings.path);
+		const auto zipPath = folder + u".zip"_q;
+		auto entries = Storage::GatherFolderArchiveEntries(folder);
+		if (!entries) {
+			ioError(zipPath);
+			return;
+		}
+		const auto zip = Storage::WriteArchive(std::move(*entries),
+			std::numeric_limits<int64>::max(), nullptr);
+		if (zip.status != Storage::ArchiveWriteResult::Status::Done
+			|| !QFile::rename(zip.path, zipPath)) {
+			if (!zip.path.isEmpty()) QFile::remove(zip.path);
+			ioError(zipPath);
+			return;
+		}
+		path = zipPath;
+	}
 	setState(FinishedState{
-		_writer->mainFilePath(),
+		path,
 		_stats.filesCount(),
 		_stats.bytesCount() });
 }

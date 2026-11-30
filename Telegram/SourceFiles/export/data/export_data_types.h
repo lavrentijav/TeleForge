@@ -1300,6 +1300,7 @@ struct Message {
 	Media media;
 	ServiceAction action;
 	bool out = false;
+	bool deleted = false;
 	std::vector<std::vector<HistoryMessageMarkupButton>> inlineButtonRows;
 	std::optional<RichMessage> richMessage;
 

@@ -170,6 +170,20 @@ void SettingsWidget::setupOptions(not_null<Ui::VerticalLayout*> container) {
 		setupFullExportOptions(container);
 	}
 	setupMediaOptions(container);
+	const auto addExportToggle = [&](QString text, bool Settings::*field) {
+		const auto checkbox = container->add(
+			object_ptr<Ui::Checkbox>(container, text, readData().*field,
+				st::defaultBoxCheckbox),
+			st::exportSettingPadding);
+		checkbox->checkedChanges() | rpl::on_next([=](bool checked) {
+			changeData([=](Settings &settings) { settings.*field = checked; });
+		}, checkbox->lifetime());
+	};
+	if (_singlePeerId) {
+		addExportToggle(u"Include locally archived deleted messages"_q,
+			&Settings::includeDeleted);
+	}
+	addExportToggle(u"Also save as a ZIP archive"_q, &Settings::packageAsZip);
 	if (!_singlePeerId) {
 		setupOtherOptions(container);
 	}

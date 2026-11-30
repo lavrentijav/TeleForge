@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/application.h"
 #include "core/file_utilities.h"
 #include "main/main_session.h"
+#include "tfc/features/teleforge/teleforge_storage.h"
 #include "data/data_session.h"
 #include "base/platform/base_platform_info.h"
 #include "base/unixtime.h"
@@ -85,6 +86,8 @@ void SuggestBox::prepare() {
 
 Environment PrepareEnvironment(not_null<Main::Session*> session) {
 	auto result = Environment();
+	result.archiveAccountId = session->userId().bare;
+	result.archiveDatabasePath = TeleForge::Storage::databasePath().toUtf8();
 	result.internalLinksDomain = session->serverConfig().internalLinksDomain;
 	result.aboutTelegram = tr::lng_export_about_telegram(tr::now).toUtf8();
 	result.aboutContacts = tr::lng_export_about_contacts(tr::now).toUtf8();

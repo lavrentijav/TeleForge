@@ -1521,11 +1521,13 @@ QByteArray SerializeMessage(
 		const QString &internalLinksDomain) {
 	using namespace Data;
 
+	const auto deleted = message.deleted ? "true" : "";
 	if (v::is<UnsupportedMedia>(message.media.content)
 		&& !message.richMessage) {
 		return SerializeObject(context, {
 			{ "id", Data::NumberToString(message.id) },
-			{ "type", SerializeString("unsupported") }
+			{ "type", SerializeString("unsupported") },
+			{ "deleted", deleted },
 		});
 	}
 
@@ -1554,6 +1556,7 @@ QByteArray SerializeMessage(
 	},
 	{ "date", SerializeDate(message.date) },
 	{ "date_unixtime", SerializeDateRaw(message.date) },
+	{ "deleted", deleted },
 	};
 	context.nesting.push_back(Context::kObject);
 	const auto serialized = [&] {

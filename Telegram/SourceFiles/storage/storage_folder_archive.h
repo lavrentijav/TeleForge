@@ -48,6 +48,7 @@ struct ArchiveWriteResult {
 
 [[nodiscard]] std::optional<ArchiveEntries> GatherArchiveEntries(
 	const Ui::PreparedFileArchive &job);
+[[nodiscard]] std::optional<ArchiveEntries> GatherFolderArchiveEntries(const QString &folder);
 [[nodiscard]] int64 ArchiveSizeEstimate(const ArchiveEntries &entries);
 [[nodiscard]] ArchiveWriteResult WriteArchive(
 	ArchiveEntries &&entries,

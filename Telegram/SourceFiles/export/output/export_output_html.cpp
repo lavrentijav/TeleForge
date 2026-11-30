@@ -59,6 +59,13 @@ constexpr auto kWebSessionsPriority = 8;
 constexpr auto kOtherPriority = 9;
 
 const auto kLineBreak = QByteArrayLiteral("<br>");
+constexpr auto kDeletedMessageIcon =
+	R"(<svg class="deleted_icon" width="12" height="12" viewBox="0 0 12 12")"
+	R"( role="img" aria-label="Deleted message" fill="currentColor">)"
+	"<title>Deleted message</title>"
+	R"(<path d="M4 1h4l.5 1H11v1H1V2h2.5z"/>)"
+	R"(<path d="M2.5 4h7l-.6 6a1 1 0 0 1-1 1H4.1a1 1 0 0 1-1-1z"/>)"
+	"</svg>";
 
 using Context = details::HtmlContext;
 using UserpicData = details::UserpicData;
@@ -3302,6 +3309,7 @@ struct HtmlWriter::MessageInfo {
 	bool forwarded = false;
 	bool showForwardedAsOriginal = false;
 	TimeId forwardedDate = 0;
+	bool deleted = false;
 };
 
 class HtmlWriter::Wrap {
@@ -3364,7 +3372,8 @@ public:
 		const Data::DialogInfo &dialog,
 		const QString &basePath,
 		const QByteArray &text,
-		const Data::Photo *photo = nullptr);
+		const Data::Photo *photo = nullptr,
+		bool deleted = false);
 	[[nodiscard]] std::pair<MessageInfo, QByteArray> pushMessage(
 		const Data::Message &message,
 		const MessageInfo *previous,
@@ -3876,12 +3885,16 @@ QByteArray HtmlWriter::Wrap::pushServiceMessage(
 		const Data::DialogInfo &dialog,
 		const QString &basePath,
 		const QByteArray &serialized,
-		const Data::Photo *photo) {
+		const Data::Photo *photo,
+		bool deleted) {
 	auto result = pushTag("div", {
-		{ "class", "message service" },
+		{ "class", deleted ? "message service deleted" : "message service" },
 		{ "id", "message" + Data::NumberToString(messageId) }
 	});
 	result.append(pushDiv("body details"));
+	if (deleted) {
+		result.append(kDeletedMessageIcon);
+	}
 	result.append(serialized);
 	result.append(popTag());
 	if (photo) {
@@ -3924,13 +3937,16 @@ auto HtmlWriter::Wrap::pushMessage(
 	info.forwardedDate = message.forwardedDate;
 	info.forwarded = message.forwarded;
 	info.showForwardedAsOriginal = message.showForwardedAsOriginal;
+	info.deleted = message.deleted;
 	if (v::is<UnsupportedMedia>(message.media.content)) {
 		return { info, pushServiceMessage(
 			message.id,
 			dialog,
 			basePath,
 			"This message is not supported by this version "
-			"of TeleForge Desktop. Please update the application.") };
+			"of TeleForge Desktop. Please update the application.",
+			nullptr,
+			message.deleted) };
 	}
 
 	const auto wrapReplyToLink = [&](const QByteArray &text) {
@@ -4457,7 +4473,8 @@ auto HtmlWriter::Wrap::pushMessage(
 			dialog,
 			basePath,
 			serviceText,
-			photo) };
+			photo,
+			message.deleted) };
 	}
 	info.type = MessageInfo::Type::Default;
 
@@ -4498,9 +4515,13 @@ auto HtmlWriter::Wrap::pushMessage(
 		return QByteArray();
 	}();
 
-	const auto className = wrap
-		? "message default clearfix"
-		: "message default clearfix joined";
+	auto className = QByteArray("message default clearfix");
+	if (!wrap) {
+		className.append(" joined");
+	}
+	if (message.deleted) {
+		className.append(" deleted");
+	}
 	auto block = pushTag("div", {
 		{ "class", className },
 		{ "id", "message" + NumberToString(message.id) }
@@ -4515,6 +4536,9 @@ auto HtmlWriter::Wrap::pushMessage(
 		{ "class", "pull_right date details" },
 		{ "title", FormatDateTime(message.date, true) },
 	}));
+	if (message.deleted) {
+		block.append(kDeletedMessageIcon);
+	}
 	block.append(FormatTimeText(message.date));
 	block.append(popTag());
 	if (wrap) {
@@ -4754,6 +4778,8 @@ bool HtmlWriter::Wrap::messageNeedsWrap(
 	if (!previous) {
 		return true;
 	} else if (previous->type != MessageInfo::Type::Default) {
+		return true;
+	} else if (message.deleted != previous->deleted) {
 		return true;
 	} else if (!message.fromId || previous->fromId != message.fromId) {
 		return true;

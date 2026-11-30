@@ -483,6 +483,10 @@ std::optional<ArchiveEntries> GatherArchiveEntries(
 		: WalkFolder(job.folder, job.root);
 }
 
+std::optional<ArchiveEntries> GatherFolderArchiveEntries(const QString &folder) {
+	return WalkFolder(folder, QFileInfo(folder).fileName());
+}
+
 int64 ArchiveSizeEstimate(const ArchiveEntries &entries) {
 	auto result = kArchiveEntryOverhead;
 	for (const auto &entry : entries.list) {

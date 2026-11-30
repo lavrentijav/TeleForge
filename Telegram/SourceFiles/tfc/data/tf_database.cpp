@@ -271,6 +271,18 @@ std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId 
 	);
 }
 
+std::vector<DeletedMessage> readDeletedForExport(
+		const std::string &databasePath,
+		TfId userId,
+		TfId dialogId,
+		TfId topicId) {
+	auto storage = TeleForge::Storage::MakeUnifiedStorage(databasePath);
+	return storage.get_all<DeletedMessage>(where(
+		column<DeletedMessage>(&DeletedMessage::userId) == userId
+		&& column<DeletedMessage>(&DeletedMessage::dialogId) == dialogId
+		&& (column<DeletedMessage>(&DeletedMessage::topicId) == topicId || topicId == 0)));
+}
+
 TfId forEachDeletedAfter(TfId after, const std::function<void(const TfMessageBase &)> &each) {
 	auto last = after;
 	for (;;) {

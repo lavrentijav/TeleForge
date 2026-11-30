@@ -44,6 +44,9 @@ bool addDeletedMessage(const DeletedMessage &message);
 // Bumped on every stored deletion so callers can skip a rescan of the whole table.
 [[nodiscard]] unsigned long long deletedMessagesRevision();
 std::vector<DeletedMessage> getDeletedMessages(TfId userId, TfId dialogId, TfId topicId, TfId minId, TfId maxId, int totalLimit, const std::string &searchQuery = "");
+// Export runs on a worker; never share the application's storage handle.
+std::vector<DeletedMessage> readDeletedForExport(
+	const std::string &databasePath, TfId userId, TfId dialogId, TfId topicId);
 bool hasDeletedMessages(TfId userId, TfId dialogId, TfId topicId);
 
 // Rows stored after a given local row id, oldest first, in pages. Returns the

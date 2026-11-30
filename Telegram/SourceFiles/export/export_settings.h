@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/flags.h"
 #include "base/flat_map.h"
 
+#include <cstdint>
+
 namespace Export {
 namespace Output {
 enum class Format;
@@ -78,6 +80,8 @@ struct Settings {
 
 	QString path;
 	bool forceSubPath = false;
+	bool includeDeleted = false;
+	bool packageAsZip = false;
 	Output::Format format = Output::Format();
 
 	Types types = DefaultTypes();
@@ -120,6 +124,8 @@ struct Settings {
 };
 
 struct Environment {
+	std::int64_t archiveAccountId = 0;
+	QByteArray archiveDatabasePath;
 	QString internalLinksDomain;
 	QByteArray aboutTelegram;
 	QByteArray aboutContacts;
