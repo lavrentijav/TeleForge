@@ -1,6 +1,8 @@
 #include "tfc/features/sync/teleforge_bootstrap_config.h"
 #include "tfc/features/sync/teleforge_bootstrap_crypto.h"
 
+#include "tfc/features/sync/teleforge_bootstrap_payload.h"
+
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -70,5 +72,23 @@ int main() {
 	Check(local && Parse(*local) && Serialize(*Parse(*local)) == local, "local roundtrip failed");
 	Check(!Serialize(SQLiteService{}), "empty path accepted");
 	Check(!Parse(std::string(20000, 'x')), "oversize input accepted");
+	namespace Payload = TeleForge::Sync::BootstrapPayload;
+	const auto salt = std::string(16, 'a');
+	const auto otherSalt = std::string(16, 'b');
+	e.certificate.reset();
+	e.password = "unique-test-database-secret";
+	const auto document = Payload::Encode(e, salt, "archive password");
+	Check(document && document->find(e.password) == std::string::npos, "plaintext config exposed");
+	const auto decoded = Payload::Decode(*document, salt, "archive password");
+	Check(decoded && Serialize(*decoded) == Serialize(e), "document roundtrip failed");
+	Check(!Payload::Decode(*document, salt, "wrong password"), "wrong password accepted");
+	Check(!Payload::Decode(*document, otherSalt, "archive password"), "note salt mismatch accepted");
+	auto tampered = *document;
+	tampered.replace(Payload::kMagic.size(), salt.size(), otherSalt);
+	Check(!Payload::Decode(tampered, otherSalt, "archive password"), "salt substitution accepted");
+	tampered = *document;
+	tampered.back() ^= 1;
+	Check(!Payload::Decode(tampered, salt, "archive password"), "damaged document accepted");
+	Check(!Payload::Encode(e, {}, "archive password"), "missing salt accepted");
 	std::cout << "bootstrap config tests passed\n";
 }
