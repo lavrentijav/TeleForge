@@ -12240,27 +12240,40 @@ void HistoryWidget::paintEvent(QPaintEvent *e) {
 		auto p = QPainter(this);
 		p.fillRect(e->rect(), st::windowBg);
 		p.fillRect(e->rect(), QColor(0, 0, 0, 128));
-		p.setOpacity(0.18);
-		p.setRenderHint(QPainter::Antialiasing);
-		static auto icon = QSvgRenderer(u":/gui/icons/teleforge/ghost_background.svg"_q);
-		const auto size = icon.defaultSize();
-		constexpr auto kTile = 260;
-		const auto drawGhost = [&](int x, int y, qreal scale, int angle) {
+
+		// The ghosts are wall paper decoration, so they must stay behind the
+		// message list only: the top bars, the bot keyboard and the compose
+		// field sit outside of the scroll area and must always be above them.
+		auto ghosts = _scroll
+			? _scroll->geometry()
+			: rect();
+		ghosts = ghosts.intersected(e->rect());
+		if (!ghosts.isEmpty()) {
 			p.save();
-			p.translate(x, y);
-			p.rotate(angle);
-			p.scale(scale, scale);
-			p.translate(-size.width() / 2., -size.height() / 2.);
-			icon.render(&p, QRectF(QPointF(), size));
-			p.restore();
-		};
-		for (auto y = 0; y < height(); y += kTile) {
-			for (auto x = 0; x < width(); x += kTile) {
-				drawGhost(x + 45, y + 45, 1.4, -20);
-				drawGhost(x + 180, y + 75, 2.1, 18);
-				drawGhost(x + 100, y + 175, 1.1, 15);
-				drawGhost(x + 220, y + 220, 1.7, -15);
+			p.setClipRect(ghosts);
+			p.setOpacity(0.18);
+			p.setRenderHint(QPainter::Antialiasing);
+			static auto icon = QSvgRenderer(u":/gui/icons/teleforge/ghost_background.svg"_q);
+			const auto size = icon.defaultSize();
+			constexpr auto kTile = 260;
+			const auto drawGhost = [&](int x, int y, qreal scale, int angle) {
+				p.save();
+				p.translate(x, y);
+				p.rotate(angle);
+				p.scale(scale, scale);
+				p.translate(-size.width() / 2., -size.height() / 2.);
+				icon.render(&p, QRectF(QPointF(), size));
+				p.restore();
+			};
+			for (auto y = 0; y < height(); y += kTile) {
+				for (auto x = 0; x < width(); x += kTile) {
+					drawGhost(x + 45, y + 45, 1.4, -20);
+					drawGhost(x + 180, y + 75, 2.1, 18);
+					drawGhost(x + 100, y + 175, 1.1, 15);
+					drawGhost(x + 220, y + 220, 1.7, -15);
+				}
 			}
+			p.restore();
 		}
 	} else {
 		Window::SectionWidget::PaintBackground(
