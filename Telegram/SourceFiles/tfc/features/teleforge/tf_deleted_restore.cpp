@@ -63,6 +63,8 @@ void RestoreOne(
 		const TfMessageBase &stored) {
 	auto text = Ui::Text::WithEntities(QString::fromStdString(stored.text));
 	if (text.text.isEmpty()) {
+		LOG(("TeleForge: skipped deleted message without text, id %1"
+			).arg(stored.messageId));
 		return;
 	}
 	const auto entities = TfMapper::deserializeTextWithEntities(
@@ -73,9 +75,6 @@ void RestoreOne(
 	auto flags = MessageFlags(MessageFlag::Local | MessageFlag::HistoryEntry);
 	if (author) {
 		flags |= MessageFlag::HasFromId;
-	}
-	if (TfMessageIsOut(stored.flags)) {
-		flags |= MessageFlag::Outgoing;
 	}
 	if (!stored.postAuthor.empty()) {
 		flags |= MessageFlag::HasPostAuthor;
@@ -140,6 +139,10 @@ void restoreForHistory(not_null<History*> history) {
 		LOG(("TeleForge: restored %1 deleted message(s) into chat %2")
 			.arg(added)
 			.arg(peer->id.value));
+	} else {
+		LOG(("TeleForge: no deleted messages restored in chat %1, rows %2")
+			.arg(peer->id.value)
+			.arg(int(stored.size())));
 	}
 }
 
