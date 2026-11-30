@@ -3210,14 +3210,10 @@ void ApiWrap::requestTopicMessages(
 		skipTopicProcess(u"peer is not loaded"_q);
 		return;
 	}
-	mainRequest(MTPchannels_GetMessages(
-		MTP_inputChannel(
-			inputPeer.c_inputPeerChannel().vchannel_id(),
-			inputPeer.c_inputPeerChannel().vaccess_hash()),
-		MTP_vector<MTPInputMessage>(
-			1,
-			MTP_inputMessageID(MTP_int(topicRootId)))
-	)).done([=](const MTPmessages_Messages &rootResult) {
+	const auto rootChannel = MTP_inputChannel(
+		inputPeer.c_inputPeerChannel().vchannel_id(),
+		inputPeer.c_inputPeerChannel().vaccess_hash());
+	const auto rootDone = [=](const MTPmessages_Messages &rootResult) {
 		Expects(_topicProcess != nullptr);
 
 		auto rootSlice = rootResult.match([&](
@@ -3268,13 +3264,28 @@ void ApiWrap::requestTopicMessages(
 
 				requestTopicMessagesSlice();
 			});
-	}).fail([=](const MTP::Error &error) {
-		if (!PeerUnavailableError(error)) {
+	};
+	const auto rootFail = [=](const MTP::Error &e) {
+		if (!PeerUnavailableError(e)) {
 			return false;
 		}
-		skipTopicProcess(error.type());
+		skipTopicProcess(e.type());
 		return true;
-	}).send();
+	};
+	auto request = MTPchannels_GetMessages(
+		rootChannel,
+		MTP_vector<MTPInputMessage>(
+			1,
+			MTP_inputMessageID(MTP_int(topicRootId))));
+	if (_plainMessages) {
+		_mtp.request(std::move(request)).fail([=](const MTP::Error &e) {
+			if (!rootFail(e)) {
+				error(e);
+			}
+		}).done(rootDone).send();
+	} else {
+		mainRequest(std::move(request)).fail(rootFail).done(rootDone).send();
+	}
 }
 
 void ApiWrap::requestTopicMessagesSlice() {
@@ -3323,7 +3334,14 @@ void ApiWrap::requestTopicReplies(
 		base::take(_topicProcess->requestDone)(std::move(result));
 	};
 
-	mainRequest(MTPmessages_GetReplies(
+	const auto fail = [=](const MTP::Error &e) {
+		if (!PeerUnavailableError(e)) {
+			return false;
+		}
+		skipTopicProcess(e.type());
+		return true;
+	};
+	auto request = MTPmessages_GetReplies(
 		_topicProcess->inputPeer,
 		MTP_int(_topicProcess->topicRootId),
 		MTP_int(offsetId),
@@ -3332,14 +3350,16 @@ void ApiWrap::requestTopicReplies(
 		MTP_int(limit),
 		MTP_int(0),
 		MTP_int(0),
-		MTP_long(0)
-	)).done(doneHandler).fail([=](const MTP::Error &error) {
-		if (!PeerUnavailableError(error)) {
-			return false;
-		}
-		skipTopicProcess(error.type());
-		return true;
-	}).send();
+		MTP_long(0));
+	if (_plainMessages) {
+		_mtp.request(std::move(request)).fail([=](const MTP::Error &e) {
+			if (!fail(e)) {
+				error(e);
+			}
+		}).done(doneHandler).send();
+	} else {
+		mainRequest(std::move(request)).fail(fail).done(doneHandler).send();
+	}
 }
 
 void ApiWrap::loadTopicMessagesFiles(Data::MessagesSlice &&slice) {
