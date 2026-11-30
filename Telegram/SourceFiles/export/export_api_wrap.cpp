@@ -824,6 +824,12 @@ void ApiWrap::startExport(
 	_startProcess = std::make_unique<StartProcess>();
 	_startProcess->done = std::move(done);
 
+	LOG((u"Export Info: Session start, types %1, media %2, from %3, till %4."_q
+		).arg(settings.types.value()
+		).arg(settings.media.types.value()
+		).arg(settings.singlePeerFrom
+		).arg(settings.singlePeerTill));
+
 	using Step = StartProcess::Step;
 	if (_settings->types & Settings::Type::Userpics) {
 		_startProcess->steps.push_back(Step::UserpicsCount);
@@ -1822,6 +1828,32 @@ void ApiWrap::requestMessages(
 	requestMessagesCount(0);
 }
 
+namespace {
+
+// The server may answer a one-message probe with messageEmpty instead of an
+// actual message. Such an answer says nothing about the history contents, so
+// the date must stay unknown instead of being treated as "no messages".
+[[nodiscard]] std::optional<TimeId> ProbedMessageDate(
+		const MTPmessages_Messages &data) {
+	return data.match(
+	[](const MTPDmessages_messagesNotModified &) -> std::optional<TimeId> {
+		return std::nullopt;
+	}, [](const auto &data) -> std::optional<TimeId> {
+		const auto &list = data.vmessages().v;
+		if (list.isEmpty()) {
+			return std::nullopt;
+		}
+		return list[0].match(
+		[](const MTPDmessageEmpty &) -> std::optional<TimeId> {
+			return std::nullopt;
+		}, [](const auto &data) -> std::optional<TimeId> {
+			return data.vdate().v;
+		});
+	});
+}
+
+} // namespace
+
 void ApiWrap::requestMessagesCount(int localSplitIndex) {
 	Expects(_chatProcess != nullptr);
 	Expects(localSplitIndex < _chatProcess->info.splits.size());
@@ -1861,11 +1893,17 @@ void ApiWrap::requestMessagesCount(int localSplitIndex) {
 			error("Unexpected messagesNotModified received.");
 			return;
 		}
-		const auto skipSplit = !Data::SingleMessageAfter(
-			result,
-			_settings->singlePeerFrom);
+		const auto date = ProbedMessageDate(result);
+		const auto from = _settings->singlePeerFrom;
+		const auto skipSplit = date && (from > 0) && (*date <= from);
+		LOG((u"Export Info: Split %1, count %2, first date %3, from %4."_q
+			).arg(splitIndex
+			).arg(count
+			).arg(date.value_or(0)
+			).arg(from));
 		if (skipSplit) {
 			// No messages from the requested range, skip this split.
+			LOG(("Export Info: Split skipped, first date is not after from."));
 			messagesCountLoaded(localSplitIndex, 0);
 			return;
 		}
@@ -1891,9 +1929,14 @@ void ApiWrap::checkFirstMessageDate(int localSplitIndex, int count) {
 		[=](const MTPmessages_Messages &result) {
 		Expects(_chatProcess != nullptr);
 
-		const auto skipSplit = !Data::SingleMessageBefore(
-			result,
-			_settings->singlePeerTill);
+		const auto date = ProbedMessageDate(result);
+		const auto till = _settings->singlePeerTill;
+		const auto skipSplit = date && (*date >= till);
+		LOG((u"Export Info: Split %1, oldest date %2, till %3%4."_q
+			).arg(_chatProcess->info.splits[localSplitIndex]
+			).arg(date.value_or(0)
+			).arg(till
+			).arg(skipSplit ? u", skipped"_q : QString()));
 		messagesCountLoaded(localSplitIndex, skipSplit ? 0 : count);
 	});
 }
@@ -2152,6 +2195,14 @@ void ApiWrap::finishDialogsList() {
 
 	const auto process = base::take(_dialogsProcess);
 	Data::FinalizeDialogsInfo(process->info, *_settings);
+	for (const auto &dialog : process->info.chats) {
+		LOG((u"Export Info: Dialog type %1, peer %2, splits %3, only my %4, count %5."_q
+			).arg(int(dialog.type)
+			).arg(dialog.peerId.value
+			).arg(int(dialog.splits.size())
+			).arg(dialog.onlyMyMessages ? 1 : 0
+			).arg(int(dialog.messagesCountPerSplit.size())));
+	}
 	process->done(std::move(process->info));
 }
 
@@ -2274,6 +2325,11 @@ void ApiWrap::requestMessagesSlice() {
 
 	const auto count = _chatProcess->info.messagesCountPerSplit[
 		_chatProcess->localSplitIndex];
+	if (_chatProcess->largestIdPlusOne == 1) {
+		LOG((u"Export Info: Slice request, split %1, count %2."_q
+			).arg(_chatProcess->info.splits[_chatProcess->localSplitIndex]
+			).arg(count));
+	}
 	if (!count) {
 		startMessagesSlice({});
 		return;
@@ -2340,6 +2396,8 @@ void ApiWrap::requestChatMessages(
 		if (error.type() == u"CHANNEL_PRIVATE"_q
 			&& realPeerInput.type() == mtpc_inputPeerChannel
 			&& !_chatProcess->info.onlyMyMessages) {
+			LOG(("Export Info: Channel history is not available, "
+				"exporting own messages only."));
 			_chatProcess->info.onlyMyMessages = true;
 			requestChatMessages(
 				splitIndex,
@@ -2991,9 +3049,18 @@ void ApiWrap::skipChatProcess(const QString &reason) {
 	if (!_chatProcess) {
 		return;
 	}
-	LOG((u"Export Error: Chat skipped, %1."_q).arg(reason));
+	const auto singlePeer = _settings->onlySinglePeer();
+	LOG((u"Export Error: Chat skipped, %1.%2"_q).arg(
+		reason,
+		singlePeer ? u" Single peer export would be empty."_q : QString()));
 
 	const auto process = base::take(_chatProcess);
+	if (singlePeer) {
+		// A single chat was requested explicitly, so a skipped process must
+		// not be reported as a successfully exported empty history.
+		error(u"Could not export this chat history: "_q + reason);
+		return;
+	}
 	if (process->start(process->info)) {
 		process->done();
 	}
@@ -3006,6 +3073,10 @@ void ApiWrap::skipTopicProcess(const QString &reason) {
 	LOG((u"Export Error: Topic skipped, %1."_q).arg(reason));
 
 	const auto process = base::take(_topicProcess);
+	if (_settings->onlySinglePeer()) {
+		error(u"Could not export this topic history: "_q + reason);
+		return;
+	}
 	if (process->start(0)) {
 		process->done();
 	}
