@@ -8,6 +8,8 @@
 
 #include <optional>
 
+#include "tfc/features/sync/teleforge_bootstrap_note.h"
+
 namespace Main {
 class Session;
 } // namespace Main
@@ -24,16 +26,22 @@ namespace TeleForge::Sync {
 // Returns the salt if `note` is a salt note written by SaltNoteText.
 [[nodiscard]] std::optional<QByteArray> ParseSaltNote(const QString &note);
 
+enum class BootstrapNoteStatus { Missing, Legacy, Linked, Unrecognized, RequestFailed };
+
+struct BootstrapNoteResult {
+	BootstrapNoteStatus status;
+	std::optional<BootstrapNote::Reference> reference;
+};
+
+// Reads the current account's note from the server, not the peer cache.
+void LoadCloudBootstrapNote(
+	not_null<Main::Session*> session,
+	Fn<void(BootstrapNoteResult)> done);
+
 // Writes the salt into the own-account note (contacts.updateContactNote).
 void SaveAccountSaltNote(
 	not_null<Main::Session*> session,
 	const QByteArray &salt,
 	Fn<void(bool ok, QString error)> done);
-
-// Reads the salt from the own-account note after a fresh full-info fetch.
-// Calls `done` once; nullopt means the note is missing or not a salt note.
-void LoadAccountSaltNote(
-	not_null<Main::Session*> session,
-	Fn<void(std::optional<QByteArray> salt)> done);
 
 } // namespace TeleForge::Sync

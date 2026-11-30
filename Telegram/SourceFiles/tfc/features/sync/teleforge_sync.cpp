@@ -449,12 +449,19 @@ void setArchivePassphrase(
 		return true;
 	};
 	const auto storageError = QStringLiteral("Could not save the archive key on this device.");
-	LoadAccountSaltNote(session, [=](std::optional<QByteArray> existing) {
-		if (existing) {
-			const auto ok = activate(*existing);
+	LoadCloudBootstrapNote(session, [=](BootstrapNoteResult note) {
+		if (note.reference) {
+			const auto salt = QByteArray::fromHex(QByteArray::fromStdString(note.reference->saltHex));
+			const auto ok = activate(salt);
 			if (done) {
 				done(ok, ok ? QString() : storageError);
 			}
+			return;
+		}
+		if (note.status != BootstrapNoteStatus::Missing) {
+			if (done) done(false, note.status == BootstrapNoteStatus::RequestFailed
+				? u"Could not read the archive note from Telegram. Try again."_q
+				: u"The account note is already in use or its format is unsupported."_q);
 			return;
 		}
 		// First device for this account: create the salt and publish it.
