@@ -23,12 +23,16 @@
 
 #include "logs.h"
 
+#include <functional>
 #include <map>
 
 namespace TeleForge::DeletedRestore {
 namespace {
 
 constexpr auto kRestoreDelayMs = crl::time(400);
+constexpr auto kRestoreAttempts = 10;
+constexpr auto kAttachRetryMs = crl::time(500);
+constexpr auto kAttachAttempts = 30;
 
 // Restored rows are keyed by the storage row id, not by the original MsgId:
 // the recreated item gets a local non-history id so it can never collide with
@@ -164,21 +168,40 @@ void attachSession(not_null<Main::Session*> session) {
 			if (!peer) {
 				return;
 			}
-			base::call_delayed(kRestoreDelayMs, session, [=] {
+			// The chat may be activated before its history is loaded.
+			auto attempts = std::make_shared<int>(0);
+			auto restore = std::make_shared<std::function<void()>>();
+			std::weak_ptr<std::function<void()>> weakRestore = restore;
+			*restore = [=] {
 				if (const auto history = session->data().historyLoaded(peer)) {
 					restoreForHistory(history);
+					return;
+				} else if (++*attempts < kRestoreAttempts) {
+					if (const auto strong = weakRestore.lock()) {
+						base::call_delayed(kRestoreDelayMs, session, *strong);
+					}
 				}
-			});
+			};
+			base::call_delayed(kRestoreDelayMs, session, *restore);
 		}, controller->lifetime());
 	};
 	if (const auto controller = session->tryResolveWindow()) {
 		attach(controller);
 	} else {
-		base::call_delayed(1000, session, [=] {
+		// The window may be created after the session is initialized.
+		auto attempts = std::make_shared<int>(0);
+		auto retry = std::make_shared<std::function<void()>>();
+		std::weak_ptr<std::function<void()>> weakRetry = retry;
+		*retry = [=] {
 			if (const auto controller = session->tryResolveWindow()) {
 				attach(controller);
+			} else if (++*attempts < kAttachAttempts) {
+				if (const auto strong = weakRetry.lock()) {
+					base::call_delayed(kAttachRetryMs, session, *strong);
+				}
 			}
-		});
+		};
+		base::call_delayed(kAttachRetryMs, session, *retry);
 	}
 }
 
