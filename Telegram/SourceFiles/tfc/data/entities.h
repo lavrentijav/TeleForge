@@ -63,6 +63,14 @@ class EditedMessage : public TfMessageBase
 {
 };
 
+/// Bit of TfMessageBase::flags that marks a message sent by this account.
+/// Kept in sync with TfMapper::mapItemFlagsToMTPFlags.
+inline constexpr auto kTfMessageFlagOut = 0x2;
+
+[[nodiscard]] inline bool TfMessageIsOut(int flags) {
+	return (flags & kTfMessageFlagOut) != 0;
+}
+
 class DeletedDialog
 {
 public:

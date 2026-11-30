@@ -74,6 +74,9 @@ void RestoreOne(
 	if (author) {
 		flags |= MessageFlag::HasFromId;
 	}
+	if (TfMessageIsOut(stored.flags)) {
+		flags |= MessageFlag::Outgoing;
+	}
 	if (!stored.postAuthor.empty()) {
 		flags |= MessageFlag::HasPostAuthor;
 	}

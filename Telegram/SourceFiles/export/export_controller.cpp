@@ -624,6 +624,7 @@ bool ControllerObject::prepareDeleted(const Data::DialogInfo &info, int32 topicI
 			message.selfId = peerFromUser(UserId(_environment.archiveAccountId));
 			message.date = row->date ? row->date : row->entityCreateDate;
 			if (Data::SkipMessageByDate(message, _settings)) continue;
+			message.out = TfMessageIsOut(row->flags);
 			message.fromId = (row->fromId == bare && !peerIsUser(peer))
 				? peer
 				: (row->fromId > 0 ? peerFromUser(UserId(row->fromId)) : PeerId());

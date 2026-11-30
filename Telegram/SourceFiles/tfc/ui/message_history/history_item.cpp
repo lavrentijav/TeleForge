@@ -92,6 +92,9 @@ void GenerateItems(
 		base::flags<MessageFlag> flags = MessageFlag::AdminLogEntry;
 		if (from) {
 			flags |= MessageFlag::HasFromId;
+		}
+		if (TfMessageIsOut(sourceMessage.flags)) {
+			flags |= MessageFlag::Outgoing;
 		} else {
 			flags |= MessageFlag::HasPostAuthor;
 		}
