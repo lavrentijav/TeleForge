@@ -542,11 +542,14 @@ struct ApiWrap::FileProcess {
 	};
 	std::deque<Request> requests;
 	mtpRequestId requestId = 0;
+	bool finished = false;
 };
 
 struct ApiWrap::FileProgress {
 	int64 ready = 0;
 	int64 total = 0;
+	uint64 randomId = 0;
+	QString relativePath;
 };
 
 struct ApiWrap::FilePolicy {
@@ -772,11 +775,14 @@ auto ApiWrap::splitRequest(int index, Request &&request) {
 		std::forward<Request>(request)));
 }
 
-auto ApiWrap::fileRequest(const Data::FileLocation &location, int64 offset) {
+auto ApiWrap::fileRequest(
+		const std::shared_ptr<FileProcess> &process,
+		const Data::FileLocation &location,
+		int64 offset) {
 	Expects(location.dcId != 0
 		|| location.data.type() == mtpc_inputTakeoutFileLocation);
 	Expects(_takeoutId.has_value());
-	Expects(_fileProcess->requestId == 0);
+	Expects(process->requestId == 0);
 
 	return std::move(_mtp.request(MTPInvokeWithTakeout<MTPupload_GetFile>(
 		MTP_long(*_takeoutId),
@@ -786,7 +792,7 @@ auto ApiWrap::fileRequest(const Data::FileLocation &location, int64 offset) {
 			MTP_long(offset),
 			MTP_int(kFileChunkSize))
 	)).fail([=](const MTP::Error &result) {
-		filePartFailed(offset, result);
+		filePartFailed(process, offset, result);
 	}).toDC(MTP::ShiftDcId(location.dcId, MTP::kExportMediaDcShift)));
 }
 
@@ -1290,7 +1296,6 @@ void ApiWrap::finishUserpicsSlice() {
 }
 
 bool ApiWrap::loadUserpicProgress(FileProgress progress) {
-	Expects(_fileProcess != nullptr);
 	Expects(_userpicsProcess != nullptr);
 	Expects(_userpicsProcess->slice.has_value());
 	Expects((_userpicsProcess->fileIndex >= 0)
@@ -1298,8 +1303,8 @@ bool ApiWrap::loadUserpicProgress(FileProgress progress) {
 			< _userpicsProcess->slice->list.size()));
 
 	return _userpicsProcess->fileProgress(DownloadProgress{
-		_fileProcess->randomId,
-		_fileProcess->relativePath,
+		progress.randomId,
+		progress.relativePath,
 		_userpicsProcess->fileIndex,
 		progress.ready,
 		progress.total });
@@ -1437,7 +1442,6 @@ void ApiWrap::finishStoriesSlice() {
 }
 
 bool ApiWrap::loadStoryProgress(FileProgress progress) {
-	Expects(_fileProcess != nullptr);
 	Expects(_storiesProcess != nullptr);
 	Expects(_storiesProcess->slice.has_value());
 	Expects((_storiesProcess->fileIndex >= 0)
@@ -1445,8 +1449,8 @@ bool ApiWrap::loadStoryProgress(FileProgress progress) {
 			< _storiesProcess->slice->list.size()));
 
 	return _storiesProcess->fileProgress(DownloadProgress{
-		_fileProcess->randomId,
-		_fileProcess->relativePath,
+		progress.randomId,
+		progress.relativePath,
 		_storiesProcess->fileIndex,
 		progress.ready,
 		progress.total });
@@ -1646,7 +1650,6 @@ void ApiWrap::finishProfileMusicSlice() {
 }
 
 bool ApiWrap::loadProfileMusicProgress(FileProgress progress) {
-	Expects(_fileProcess != nullptr);
 	Expects(_profileMusicProcess != nullptr);
 	Expects(_profileMusicProcess->slice.has_value());
 	Expects((_profileMusicProcess->fileIndex >= 0)
@@ -1654,8 +1657,8 @@ bool ApiWrap::loadProfileMusicProgress(FileProgress progress) {
 			< _profileMusicProcess->slice->list.size()));
 
 	return _profileMusicProcess->fileProgress(DownloadProgress{
-		_fileProcess->randomId,
-		_fileProcess->relativePath,
+		progress.randomId,
+		progress.relativePath,
 		_profileMusicProcess->fileIndex,
 		progress.ready,
 		progress.total });
@@ -1987,15 +1990,20 @@ void ApiWrap::finishExport(FnMut<void()> done) {
 }
 
 void ApiWrap::skipFile(uint64 randomId) {
-	if (!_fileProcess || _fileProcess->randomId != randomId) {
+	const auto i = ranges::find(
+		_fileProcesses,
+		randomId,
+		[](const std::shared_ptr<FileProcess> &process) {
+			return process->randomId;
+		});
+	if (i == end(_fileProcesses)) {
 		return;
 	}
 	LOG(("Export Info: File skipped."));
-	if (_fileProcess->requestId) {
-		_mtp.request(base::take(_fileProcess->requestId)).cancel();
+	if ((*i)->requestId) {
+		_mtp.request(base::take((*i)->requestId)).cancel();
 	}
-	filePartCancelPending();
-	base::take(_fileProcess)->done(QString());
+	filePartFinish(*i, QString());
 }
 
 void ApiWrap::cancelExportFast() {
@@ -3088,15 +3096,14 @@ void ApiWrap::finishMessagesSlice() {
 }
 
 bool ApiWrap::loadMessageFileProgress(int index, FileProgress progress) {
-	Expects(_fileProcess != nullptr);
 	Expects(_chatProcess != nullptr);
 	Expects(_chatProcess->slice.has_value());
 	Expects(index >= 0 && index < _chatProcess->slice->list.size());
 	Expects(_chatProcess->fileIndex == index);
 
 	return _chatProcess->fileProgress(DownloadProgress{
-		.randomId = _fileProcess->randomId,
-		.path = _fileProcess->relativePath,
+		.randomId = progress.randomId,
+		.path = progress.relativePath,
 		.itemIndex = index,
 		.ready = progress.ready,
 		.total = progress.total });
@@ -3551,15 +3558,14 @@ void ApiWrap::finishTopicMessagesSlice() {
 bool ApiWrap::loadTopicMessageFileProgress(
 		int index,
 		FileProgress progress) {
-	Expects(_fileProcess != nullptr);
 	Expects(_topicProcess != nullptr);
 	Expects(_topicProcess->slice.has_value());
 	Expects(index >= 0 && index < _topicProcess->slice->list.size());
 	Expects(_topicProcess->fileIndex == index);
 
 	return _topicProcess->fileProgress(DownloadProgress{
-		.randomId = _fileProcess->randomId,
-		.path = _fileProcess->relativePath,
+		.randomId = progress.randomId,
+		.path = progress.relativePath,
 		.itemIndex = index,
 		.ready = progress.ready,
 		.total = progress.total });
@@ -3706,39 +3712,41 @@ void ApiWrap::loadFile(
 		const Data::FileOrigin &origin,
 		Fn<bool(FileProgress)> progress,
 		FnMut<void(QString)> done) {
-	Expects(_fileProcess == nullptr);
 	Expects(file.location.dcId != 0
 		|| file.location.data.type() == mtpc_inputTakeoutFileLocation);
 
-	_fileProcess = prepareFileProcess(file, origin);
-	_fileProcess->progress = std::move(progress);
-	_fileProcess->done = std::move(done);
+	auto process = prepareFileProcess(file, origin);
+	process->progress = std::move(progress);
+	process->done = std::move(done);
+	_fileProcesses.push_back(process);
 
-	if (_fileProcess->progress) {
-		const auto progress = FileProgress{
-			_fileProcess->file.size(),
-			_fileProcess->size
+	if (process->progress) {
+		const auto value = FileProgress{
+			process->file.size(),
+			process->size,
+			process->randomId,
+			process->relativePath
 		};
-		if (!_fileProcess->progress(progress)) {
+		if (!process->progress(value)) {
 			return;
 		}
 	}
 
-	loadFilePart();
+	loadFilePart(process);
 
-	Ensures(!_fileProcess->requests.empty());
+	Ensures(!process->requests.empty());
 }
 
 auto ApiWrap::prepareFileProcess(
 	const Data::File &file,
 	const Data::FileOrigin &origin) const
--> std::unique_ptr<FileProcess> {
+-> std::shared_ptr<FileProcess> {
 	Expects(_settings != nullptr);
 
 	const auto relativePath = Output::File::PrepareRelativePath(
 		_settings->path,
 		file.suggestedPath);
-	auto result = std::make_unique<FileProcess>(
+	auto result = std::make_shared<FileProcess>(
 		_settings->path + relativePath,
 		_stats);
 	result->relativePath = relativePath;
@@ -3749,53 +3757,74 @@ auto ApiWrap::prepareFileProcess(
 	return result;
 }
 
-void ApiWrap::loadFilePart() {
-	if (!_fileProcess) {
-		return;
-	}
-	auto &process = *_fileProcess;
-
+void ApiWrap::loadFilePart(const std::shared_ptr<FileProcess> &process) {
 	// Keep up to kFileRequestsCount chunk requests in flight, so large files
 	// are downloaded with pipelining instead of one round trip per chunk.
 	// Files with an unknown size keep one request at a time: their size is
 	// only discovered by a short or empty response.
-	const auto limit = (process.size > 0) ? kFileRequestsCount : 1;
-	while (process.requests.size() < limit
-		&& (process.size <= 0 || process.offset < process.size)) {
-		const auto offset = process.offset;
-		process.requests.push_back({ offset });
-		process.offset += kFileChunkSize;
+	const auto limit = (process->size > 0) ? kFileRequestsCount : 1;
+	while (process->requests.size() < limit
+		&& (process->size <= 0 || process->offset < process->size)) {
+		const auto offset = process->offset;
+		process->requests.push_back({ offset });
+		process->offset += kFileChunkSize;
 
-		auto &request = process.requests.back();
-		request.requestId = fileRequest(process.location, offset)
+		auto &request = process->requests.back();
+		request.requestId = fileRequest(process, process->location, offset)
 			.done([=](const MTPupload_File &result) {
-				filePartDone(offset, result);
+				filePartDone(process, offset, result);
 			}).send();
 	}
 }
 
-void ApiWrap::filePartCancelPending() {
-	if (!_fileProcess) {
-		return;
-	}
-	for (auto &request : _fileProcess->requests) {
+void ApiWrap::filePartCancelPending(FileProcess &process) {
+	for (auto &request : process.requests) {
 		if (request.requestId) {
 			_mtp.request(base::take(request.requestId)).cancel();
 		}
 	}
 }
 
-void ApiWrap::filePartFailed(int64 offset, const MTP::Error &result) {
-	if (!_fileProcess) {
+void ApiWrap::filePartFinish(
+		const std::shared_ptr<FileProcess> &process,
+		const QString &relativePath) {
+	const auto guard = process;
+	if (!guard || guard->finished) {
 		return;
 	}
+	guard->finished = true;
+	filePartCancelPending(*guard);
+	if (!relativePath.isEmpty()) {
+		_fileCache->save(guard->location, relativePath);
+	}
 
-	auto &process = *_fileProcess;
 	const auto i = ranges::find(
-		process.requests,
+		_fileProcesses,
+		guard.get(),
+		[](const std::shared_ptr<FileProcess> &other) {
+			return other.get();
+		});
+	if (i != end(_fileProcesses)) {
+		_fileProcesses.erase(i);
+	}
+	if (auto done = std::move(guard->done)) {
+		done(relativePath);
+	}
+}
+
+void ApiWrap::filePartFailed(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset,
+		const MTP::Error &result) {
+	if (process->finished) {
+		// Cancelled or already finished; ignore late failures.
+		return;
+	}
+	const auto i = ranges::find(
+		process->requests,
 		offset,
 		[](const FileProcess::Request &request) { return request.offset; });
-	if (i == end(process.requests)) {
+	if (i == end(process->requests)) {
 		// The request was cancelled while already being handled.
 		return;
 	}
@@ -3804,6 +3833,7 @@ void ApiWrap::filePartFailed(int64 offset, const MTP::Error &result) {
 	if (result.type() == u"TAKEOUT_FILE_EMPTY"_q
 		&& _otherDataProcess != nullptr) {
 		filePartDone(
+			process,
 			0,
 			MTP_upload_file(
 				MTP_storage_filePartial(),
@@ -3812,29 +3842,33 @@ void ApiWrap::filePartFailed(int64 offset, const MTP::Error &result) {
 	} else if (result.type() == u"LOCATION_INVALID"_q
 		|| result.type() == u"VERSION_INVALID"_q
 		|| result.type() == u"LOCATION_NOT_AVAILABLE"_q) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 	} else if (result.code() == 400
 		&& result.type().startsWith(u"FILE_REFERENCE_"_q)) {
 		// The reference is stale for every chunk request, so drop the
 		// whole in-flight pipeline and restart from the first not written
 		// chunk after refreshing the reference.
-		const auto restart = process.requests.empty()
+		const auto restart = process->requests.empty()
 			? offset
-			: process.requests.front().offset;
-		filePartCancelPending();
-		process.requests.clear();
-		process.offset = restart;
-		filePartRefreshReference(restart);
+			: process->requests.front().offset;
+		filePartCancelPending(*process);
+		process->requests.clear();
+		process->offset = restart;
+		filePartRefreshReference(process, restart);
 	} else {
 		error(result);
 	}
 }
 
-void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
-	if (!_fileProcess) {
+void ApiWrap::filePartDone(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset,
+		const MTPupload_File &result) {
+	if (process->finished) {
+		// Cancelled or already finished; ignore late responses.
 		return;
 	}
-	Expects(!_fileProcess->requests.empty());
+	Expects(!process->requests.empty());
 
 	if (result.type() == mtpc_upload_fileCdnRedirect) {
 		error("Cdn redirect is not supported.");
@@ -3842,18 +3876,18 @@ void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
 	}
 	const auto &data = result.c_upload_file();
 	if (data.vbytes().v.isEmpty()) {
-		if (_fileProcess->size > 0) {
+		if (process->size > 0) {
 			error("Empty bytes received in file part.");
 			return;
 		}
-		const auto result = _fileProcess->file.writeBlock({});
+		const auto result = process->file.writeBlock({});
 		if (!result) {
 			ioError(result);
 			return;
 		}
 	} else {
 		using Request = FileProcess::Request;
-		auto &requests = _fileProcess->requests;
+		auto &requests = process->requests;
 		const auto i = ranges::find(
 			requests,
 			offset,
@@ -3866,7 +3900,7 @@ void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
 		i->requestId = 0;
 		i->bytes = data.vbytes().v;
 
-		auto &file = _fileProcess->file;
+		auto &file = process->file;
 		while (!requests.empty() && !requests.front().bytes.isEmpty()) {
 			const auto &bytes = requests.front().bytes;
 			if (const auto result = file.writeBlock(bytes); !result) {
@@ -3876,24 +3910,23 @@ void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
 			requests.pop_front();
 		}
 
-		if (_fileProcess->progress) {
-			_fileProcess->progress(FileProgress{
+		if (process->progress) {
+			process->progress(FileProgress{
 				file.size(),
-				_fileProcess->size });
+				process->size,
+				process->randomId,
+				process->relativePath });
 		}
 
 		if (!requests.empty()
-			|| !_fileProcess->size
-			|| _fileProcess->size > _fileProcess->offset) {
-			loadFilePart();
+			|| !process->size
+			|| process->size > process->offset) {
+			loadFilePart(process);
 			return;
 		}
 	}
 
-	auto process = base::take(_fileProcess);
-	const auto relativePath = process->relativePath;
-	_fileCache->save(process->location, relativePath);
-	process->done(process->relativePath);
+	filePartFinish(process, process->relativePath);
 }
 
 QString ApiWrap::filePartMediaFolder() const {
@@ -3906,58 +3939,59 @@ QString ApiWrap::filePartMediaFolder() const {
 }
 
 void ApiWrap::filePartRetryReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		Data::FileLocation location) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
-	Expects(_fileProcess->requests.empty());
+	Expects(process->requestId == 0);
+	Expects(process->requests.empty());
 
-	_fileProcess->location = std::move(location);
-	_fileProcess->requests.push_back({ offset });
-	auto &request = _fileProcess->requests.back();
+	process->location = std::move(location);
+	process->requests.push_back({ offset });
+	auto &request = process->requests.back();
 	request.requestId = fileRequest(
-		_fileProcess->location,
+		process,
+		process->location,
 		offset
 	).done([=](const MTPupload_File &result) {
-		filePartDone(offset, result);
+		filePartDone(process, offset, result);
 	}).send();
-	_fileProcess->offset = offset + kFileChunkSize;
+	process->offset = offset + kFileChunkSize;
 }
 
-void ApiWrap::filePartRefreshReference(int64 offset) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
+void ApiWrap::filePartRefreshReference(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset) {
+	Expects(process->requestId == 0);
 
-	const auto origin = _fileProcess->origin;
+	const auto origin = process->origin;
 	if (origin.storyId) {
-		_fileProcess->requestId = mainRequest(MTPstories_GetStoriesByID(
+		process->requestId = mainRequest(MTPstories_GetStoriesByID(
 			MTP_inputPeerSelf(),
 			MTP_vector<MTPint>(1, MTP_int(origin.storyId))
 		)).fail([=](const MTP::Error &error) {
-			_fileProcess->requestId = 0;
-			filePartUnavailable();
+			process->requestId = 0;
+			filePartUnavailable(process);
 			return true;
 		}).done([=](const MTPstories_Stories &result) {
-			_fileProcess->requestId = 0;
-			filePartExtractReference(offset, result);
+			process->requestId = 0;
+			filePartExtractReference(process, offset, result);
 		}).send();
 		return;
 	}
 	if (origin.customEmojiId) {
 		const auto folder = filePartMediaFolder();
-		_fileProcess->requestId = mainRequest(
+		process->requestId = mainRequest(
 			MTPmessages_GetCustomEmojiDocuments(
 				MTP_vector<MTPlong>(
 					1,
 					MTP_long(origin.customEmojiId)))
 		).fail([=](const MTP::Error &) {
-			_fileProcess->requestId = 0;
-			filePartUnavailable();
+			process->requestId = 0;
+			filePartUnavailable(process);
 			return true;
 		}).done([=](const MTPVector<MTPDocument> &result) {
-			_fileProcess->requestId = 0;
-			filePartExtractCustomEmojiReference(
-				offset,
+			process->requestId = 0;
+			filePartExtractCustomEmojiReference(process, offset,
 				origin.customEmojiId,
 				folder,
 				result);
@@ -3966,21 +4000,20 @@ void ApiWrap::filePartRefreshReference(int64 offset) {
 	}
 	if (origin.richMessage) {
 		if (!origin.messageId) {
-			filePartUnavailable();
+			filePartUnavailable(process);
 			return;
 		}
 		const auto folder = filePartMediaFolder();
-		_fileProcess->requestId = mainRequest(MTPmessages_GetRichMessage(
+		process->requestId = mainRequest(MTPmessages_GetRichMessage(
 			origin.peer,
 			MTP_int(origin.messageId)
 		)).fail([=](const MTP::Error &) {
-			_fileProcess->requestId = 0;
-			filePartUnavailable();
+			process->requestId = 0;
+			filePartUnavailable(process);
 			return true;
 		}).done([=](const MTPmessages_Messages &result) {
-			_fileProcess->requestId = 0;
-			filePartExtractRichReference(
-				offset,
+			process->requestId = 0;
+			filePartExtractRichReference(process, offset,
 				origin,
 				folder,
 				result);
@@ -4001,21 +4034,21 @@ void ApiWrap::filePartRefreshReference(int64 offset) {
 				origin.peer.c_inputPeerChannelFromMessage().vpeer(),
 				origin.peer.c_inputPeerChannelFromMessage().vmsg_id(),
 				origin.peer.c_inputPeerChannelFromMessage().vchannel_id());
-		_fileProcess->requestId = mainRequest(MTPchannels_GetMessages(
+		process->requestId = mainRequest(MTPchannels_GetMessages(
 			channel,
 			MTP_vector<MTPInputMessage>(
 				1,
 				MTP_inputMessageID(MTP_int(origin.messageId)))
 		)).fail([=](const MTP::Error &error) {
-			_fileProcess->requestId = 0;
-			filePartUnavailable();
+			process->requestId = 0;
+			filePartUnavailable(process);
 			return true;
 		}).done([=](const MTPmessages_Messages &result) {
-			_fileProcess->requestId = 0;
-			filePartExtractReference(offset, result);
+			process->requestId = 0;
+			filePartExtractReference(process, offset, result);
 		}).send();
 	} else {
-		_fileProcess->requestId = splitRequest(
+		process->requestId = splitRequest(
 			origin.split,
 			MTPmessages_GetMessages(
 				MTP_vector<MTPInputMessage>(
@@ -4023,23 +4056,23 @@ void ApiWrap::filePartRefreshReference(int64 offset) {
 					MTP_inputMessageID(MTP_int(origin.messageId)))
 			)
 		).fail([=](const MTP::Error &error) {
-			_fileProcess->requestId = 0;
-			filePartUnavailable();
+			process->requestId = 0;
+			filePartUnavailable(process);
 			return true;
 		}).done([=](const MTPmessages_Messages &result) {
-			_fileProcess->requestId = 0;
-			filePartExtractReference(offset, result);
+			process->requestId = 0;
+			filePartExtractReference(process, offset, result);
 		}).send();
 	}
 }
 
 void ApiWrap::filePartExtractCustomEmojiReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		uint64 customEmojiId,
 		const QString &folder,
 		const MTPVector<MTPDocument> &result) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
+	Expects(process->requestId == 0);
 	Expects(_selfId.has_value());
 
 	auto context = Data::ParseMediaContext();
@@ -4061,10 +4094,10 @@ void ApiWrap::filePartExtractCustomEmojiReference(
 		}
 	}
 	if (matches != 1 || !document) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 		return;
 	}
-	auto refreshed = _fileProcess->location;
+	auto refreshed = process->location;
 	const auto mainRefreshed = Data::RefreshFileReference(
 		refreshed,
 		document->file.location);
@@ -4074,26 +4107,26 @@ void ApiWrap::filePartExtractCustomEmojiReference(
 			refreshed,
 			document->thumb.file.location);
 	if (!mainRefreshed && !thumbRefreshed) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 		return;
 	}
-	filePartRetryReference(offset, std::move(refreshed));
+	filePartRetryReference(process, offset, std::move(refreshed));
 }
 
 void ApiWrap::filePartExtractRichReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const Data::FileOrigin &origin,
 		const QString &folder,
 		const MTPmessages_Messages &result) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
+	Expects(process->requestId == 0);
 	Expects(_selfId.has_value());
 
 	const auto richMessage = ExtractFullRichMessage(
 		result,
 		origin.messageId);
 	if (!richMessage) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 		return;
 	}
 	auto context = Data::ParseMediaContext();
@@ -4104,24 +4137,24 @@ void ApiWrap::filePartExtractRichReference(
 		folder,
 		TimeId());
 	if (parsed.part) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 		return;
 	}
 	const auto refreshed = RefreshRichMessageFileReference(
-		_fileProcess->location,
+		process->location,
 		parsed);
 	if (!refreshed) {
-		filePartUnavailable();
+		filePartUnavailable(process);
 		return;
 	}
-	filePartRetryReference(offset, *refreshed);
+	filePartRetryReference(process, offset, *refreshed);
 }
 
 void ApiWrap::filePartExtractReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const MTPmessages_Messages &result) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
+	Expects(process->requestId == 0);
 
 	const auto folder = filePartMediaFolder();
 	result.match([&](const MTPDmessages_messagesNotModified &data) {
@@ -4138,60 +4171,55 @@ void ApiWrap::filePartExtractReference(
 			data.vchats(),
 			folder);
 		for (const auto &message : messages.list) {
-			if (message.id == _fileProcess->origin.messageId) {
-				auto refreshed = _fileProcess->location;
+			if (message.id == process->origin.messageId) {
+				auto refreshed = process->location;
 				if (Data::RefreshFileReference(
 						refreshed,
 						message.file().location)
 					|| Data::RefreshFileReference(
 						refreshed,
 						message.thumb().file.location)) {
-					filePartRetryReference(
-						offset,
+					filePartRetryReference(process, offset,
 						std::move(refreshed));
 					return;
 				}
 			}
 		}
-		filePartUnavailable();
+		filePartUnavailable(process);
 	});
 }
 
 void ApiWrap::filePartExtractReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const MTPstories_Stories &result) {
-	Expects(_fileProcess != nullptr);
-	Expects(_fileProcess->requestId == 0);
+	Expects(process->requestId == 0);
 
 	const auto stories = Data::ParseStoriesSlice(
 		result.data().vstories(),
 		0);
 	for (const auto &story : stories.list) {
-		if (story.id == _fileProcess->origin.storyId) {
-			auto refreshed = _fileProcess->location;
+		if (story.id == process->origin.storyId) {
+			auto refreshed = process->location;
 			if (Data::RefreshFileReference(
 					refreshed,
 					story.file().location)
 				|| Data::RefreshFileReference(
 					refreshed,
 					story.thumb().file.location)) {
-				filePartRetryReference(
-					offset,
+				filePartRetryReference(process, offset,
 					std::move(refreshed));
 				return;
 			}
 		}
 	}
-	filePartUnavailable();
+	filePartUnavailable(process);
 }
 
-void ApiWrap::filePartUnavailable() {
-	Expects(_fileProcess != nullptr);
-
+void ApiWrap::filePartUnavailable(
+		const std::shared_ptr<FileProcess> &process) {
 	LOG(("Export Error: File unavailable."));
-
-	filePartCancelPending();
-	base::take(_fileProcess)->done(QString());
+	filePartFinish(process, QString());
 }
 
 void ApiWrap::error(const MTP::Error &error) {

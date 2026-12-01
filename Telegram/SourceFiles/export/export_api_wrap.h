@@ -279,7 +279,7 @@ private:
 		FnMut<void(QString)> done,
 		Data::Message *message = nullptr,
 		Data::Story *story = nullptr);
-	std::unique_ptr<FileProcess> prepareFileProcess(
+	std::shared_ptr<FileProcess> prepareFileProcess(
 		const Data::File &file,
 		const Data::FileOrigin &origin) const;
 	bool writePreloadedFile(
@@ -290,30 +290,46 @@ private:
 		const Data::FileOrigin &origin,
 		Fn<bool(FileProgress)> progress,
 		FnMut<void(QString)> done);
-	void loadFilePart();
-	void filePartDone(int64 offset, const MTPupload_File &result);
-	void filePartFailed(int64 offset, const MTP::Error &error);
-	void filePartCancelPending();
-	void filePartUnavailable();
+	void loadFilePart(const std::shared_ptr<FileProcess> &process);
+	void filePartDone(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset,
+		const MTPupload_File &result);
+	void filePartFailed(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset,
+		const MTP::Error &error);
+	void filePartCancelPending(FileProcess &process);
+	void filePartFinish(
+		const std::shared_ptr<FileProcess> &process,
+		const QString &relativePath);
+	void filePartUnavailable(const std::shared_ptr<FileProcess> &process);
 	[[nodiscard]] QString filePartMediaFolder() const;
 	void filePartRetryReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		Data::FileLocation location);
-	void filePartRefreshReference(int64 offset);
+	void filePartRefreshReference(
+		const std::shared_ptr<FileProcess> &process,
+		int64 offset);
 	void filePartExtractCustomEmojiReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		uint64 customEmojiId,
 		const QString &folder,
 		const MTPVector<MTPDocument> &result);
 	void filePartExtractRichReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const Data::FileOrigin &origin,
 		const QString &folder,
 		const MTPmessages_Messages &result);
 	void filePartExtractReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const MTPmessages_Messages &result);
 	void filePartExtractReference(
+		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
 		const MTPstories_Stories &result);
 
@@ -327,6 +343,7 @@ private:
 	[[nodiscard]] auto splitRequest(int index, Request &&request);
 
 	[[nodiscard]] auto fileRequest(
+		const std::shared_ptr<FileProcess> &process,
 		const Data::FileLocation &location,
 		int64 offset);
 
@@ -355,7 +372,7 @@ private:
 	std::unique_ptr<StoriesProcess> _storiesProcess;
 	std::unique_ptr<ProfileMusicProcess> _profileMusicProcess;
 	std::unique_ptr<OtherDataProcess> _otherDataProcess;
-	std::unique_ptr<FileProcess> _fileProcess;
+	std::vector<std::shared_ptr<FileProcess>> _fileProcesses;
 	std::unique_ptr<LeftChannelsProcess> _leftChannelsProcess;
 	std::unique_ptr<DialogsProcess> _dialogsProcess;
 	std::unique_ptr<ChatProcess> _chatProcess;
