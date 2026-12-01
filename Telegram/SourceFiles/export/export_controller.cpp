@@ -20,6 +20,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "tfc/data/tf_database.h"
 
+#include "base/unixtime.h"
+
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -37,6 +39,44 @@ Settings NormalizeSettings(const Settings &settings) {
 	auto result = base::duplicate(settings);
 	result.types = result.fullChats = Settings::Type::AnyChatsMask;
 	return result;
+}
+
+[[nodiscard]] QString SinglePeerTypeToken(Data::DialogInfo::Type type) {
+	using Type = Data::DialogInfo::Type;
+	switch (type) {
+	case Type::Self: return u"self"_q;
+	case Type::Personal: return u"user"_q;
+	case Type::Bot: return u"bot"_q;
+	case Type::PrivateGroup: return u"group"_q;
+	case Type::PrivateSupergroup: return u"supergroup"_q;
+	case Type::PublicSupergroup: return u"public_group"_q;
+	case Type::PrivateChannel: return u"channel"_q;
+	case Type::PublicChannel: return u"public_channel"_q;
+	case Type::Replies: return u"replies"_q;
+	case Type::VerifyCodes: return u"service"_q;
+	case Type::Unknown: break;
+	}
+	return u"chat"_q;
+}
+
+[[nodiscard]] QString SanitizeFolderName(const QString &name) {
+	auto result = QString();
+	result.reserve(name.size());
+	for (const auto &ch : name) {
+		const auto code = ch.unicode();
+		result.append((code < 32
+			|| QStringLiteral("/\\:*?\"<>|").contains(ch))
+			? QChar('_')
+			: ch);
+	}
+	result = result.simplified();
+	return result.left(80);
+}
+
+[[nodiscard]] QString DateToken(TimeId date) {
+	return (date > 0)
+		? base::unixtime::parse(date).date().toString(Qt::ISODate)
+		: u"0000-00-00"_q;
 }
 
 } // namespace
@@ -104,6 +144,9 @@ private:
 	void exportNextDialog();
 	void exportTopic();
 
+	[[nodiscard]] QString singlePeerFolderName() const;
+	QString renameSinglePeerFolder(const QString &folder);
+
 	template <typename Callback = const decltype(kNullStateCallback) &>
 	ProcessingState prepareState(
 		Step step,
@@ -133,6 +176,11 @@ private:
 
 	Data::DialogsInfo _dialogsInfo;
 	int _dialogIndex = -1;
+
+	// Used to name the export folder of an explicit chat or topic export.
+	Data::DialogInfo _singlePeerInfo;
+	TimeId _firstMessageDate = 0;
+	TimeId _lastMessageDate = 0;
 
 	int _messagesWritten = 0;
 	int _messagesCount = 0;
@@ -468,6 +516,9 @@ void ControllerObject::collectDialogsList() {
 		return true;
 	}, [=](Data::DialogsInfo &&result) {
 		_dialogsInfo = std::move(result);
+		if (_settings.onlySinglePeer() && !_dialogsInfo.chats.empty()) {
+			_singlePeerInfo = _dialogsInfo.chats.front();
+		}
 		exportNext();
 	});
 }
@@ -652,6 +703,16 @@ bool ControllerObject::prepareDeleted(const Data::DialogInfo &info, int32 topicI
 }
 
 bool ControllerObject::writeMessages(Data::MessagesSlice &&slice) {
+	for (const auto &message : slice.list) {
+		if (message.date > 0) {
+			if (!_firstMessageDate || message.date < _firstMessageDate) {
+				_firstMessageDate = message.date;
+			}
+			if (!_lastMessageDate || message.date > _lastMessageDate) {
+				_lastMessageDate = message.date;
+			}
+		}
+	}
 	if (slice.list.empty()) return true;
 	if (!_deleted.empty()) {
 		auto lastId = slice.list.front().id;
@@ -928,9 +989,19 @@ ProcessingState ControllerObject::stateTopic(
 }
 
 void ControllerObject::setFinishedState() {
+	auto folder = QDir::cleanPath(_settings.path);
+	if (_settings.onlySinglePeer()
+		&& QFileInfo(folder).fileName().startsWith(u"ChatExport_"_q)) {
+		folder = renameSinglePeerFolder(folder);
+	}
 	auto path = _writer->mainFilePath();
+	if (!folder.isEmpty()) {
+		const auto fileName = QFileInfo(path).fileName();
+		if (!fileName.isEmpty()) {
+			path = folder + '/' + fileName;
+		}
+	}
 	if (_settings.packageAsZip) {
-		const auto folder = QDir::cleanPath(_settings.path);
 		const auto zipPath = folder + u".zip"_q;
 		auto entries = Storage::GatherFolderArchiveEntries(folder);
 		if (!entries) {
@@ -951,6 +1022,70 @@ void ControllerObject::setFinishedState() {
 		path,
 		_stats.filesCount(),
 		_stats.bytesCount() });
+}
+
+QString ControllerObject::singlePeerFolderName() const {
+	auto peerId = PeerId();
+	auto type = Data::DialogInfo::Type::Unknown;
+	auto name = QString();
+	if (_settings.onlySingleTopic()) {
+		peerId = PeerId(_settings.singleTopicPeerId);
+		name = _settings.singleTopicTitle;
+	} else if (_singlePeerInfo.peerId) {
+		peerId = _singlePeerInfo.peerId;
+		type = _singlePeerInfo.type;
+		name = QString::fromUtf8(_singlePeerInfo.name);
+	} else {
+		return QString();
+	}
+	if (type == Data::DialogInfo::Type::Unknown) {
+		using Type = Data::DialogInfo::Type;
+		type = peerIsUser(peerId)
+			? Type::Personal
+			: peerIsChat(peerId)
+			? Type::PrivateGroup
+			: Type::PrivateChannel;
+	}
+	const auto bare = peerId.value & PeerId::kChatTypeMask;
+	const auto from = _firstMessageDate
+		? _firstMessageDate
+		: _settings.singlePeerFrom;
+	const auto till = _lastMessageDate
+		? _lastMessageDate
+		: _settings.singlePeerTill;
+	auto result = QString("%1_%2_%3")
+		.arg(bare)
+		.arg(SinglePeerTypeToken(type), SanitizeFolderName(name));
+	if (_settings.onlySingleTopic() && _settings.singleTopicRootId) {
+		result += u"_topic_"_q + QString::number(_settings.singleTopicRootId);
+	}
+	result += u'_' + DateToken(from) + u'_' + DateToken(till);
+	return result;
+}
+
+QString ControllerObject::renameSinglePeerFolder(const QString &folder) {
+	const auto name = singlePeerFolderName();
+	if (name.isEmpty()) {
+		return folder;
+	}
+	const auto info = QFileInfo(folder);
+	const auto parent = info.absolutePath();
+	if (info.fileName() == name) {
+		return folder;
+	}
+	auto target = parent + '/' + name;
+	auto index = 1;
+	while (QFileInfo::exists(target)) {
+		target = parent + '/' + name + u" ("_q
+			+ QString::number(++index) + u')';
+	}
+	if (!QDir().rename(folder, target)) {
+		LOG((u"Export Error: could not rename '%1' to '%2'."_q
+			).arg(folder, target));
+		return folder;
+	}
+	LOG((u"Export Info: Renamed export folder to '%1'."_q).arg(target));
+	return target;
 }
 
 Controller::Controller(

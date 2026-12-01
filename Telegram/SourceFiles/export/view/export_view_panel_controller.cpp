@@ -29,11 +29,81 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_export.h"
 #include "styles/style_layers.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace Export {
 namespace View {
 namespace {
 
 constexpr auto kSaveSettingsTimeout = crl::time(1000);
+
+// Estimates the remaining export time from the overall progress speed.
+[[nodiscard]] float64 ExportProgress(const ProcessingState &state) {
+	const auto total = double(std::max(state.substepsTotal, 1));
+	auto partial = 0.;
+	if (state.entityCount > 0) {
+		partial = double(state.entityIndex) / state.entityCount;
+	} else if (state.itemCount > 0) {
+		partial = double(state.itemIndex) / state.itemCount;
+	} else if (state.bytesCount > 0) {
+		partial = double(state.bytesLoaded) / state.bytesCount;
+	}
+	partial = std::clamp(partial, 0., 1.);
+	return std::clamp(
+		(double(state.substepsPassed) + partial) / total,
+		0.,
+		1.);
+}
+
+[[nodiscard]] QString FormatTimeLeft(int seconds) {
+	if (seconds < 60) {
+		return tr::lng_seconds(tr::now, lt_count, seconds);
+	} else if (seconds < 3600) {
+		return tr::lng_minutes(tr::now, lt_count, (seconds + 30) / 60);
+	}
+	const auto hours = seconds / 3600;
+	const auto minutes = (seconds % 3600 + 30) / 60;
+	if (hours >= 24 || !minutes) {
+		return tr::lng_hours(tr::now, lt_count, hours);
+	}
+	return tr::lng_hours(tr::now, lt_count, hours)
+		+ ' ' + tr::lng_minutes(tr::now, lt_count, minutes);
+}
+
+[[nodiscard]] QString EstimateTimeLeft(
+		crl::time &started,
+		int &lastLeft,
+		const ProcessingState &state) {
+	const auto now = crl::now();
+	const auto progress = ExportProgress(state);
+	if (progress <= 0.005) {
+		started = 0;
+		lastLeft = 0;
+		return QString();
+	}
+	if (!started) {
+		started = now;
+		return QString();
+	}
+	const auto elapsed = now - started;
+	if (elapsed < 3000 || progress >= 0.999) {
+		return QString();
+	}
+	const auto rate = progress / double(elapsed);
+	if (rate <= 0.) {
+		return QString();
+	}
+	auto left = int(std::llround((1. - progress) / rate / 1000.));
+	if (left < 5) {
+		return QString();
+	}
+	if (lastLeft > 0) {
+		left = (lastLeft * 3 + left) / 4;
+	}
+	lastLeft = left;
+	return FormatTimeLeft(left);
+}
 
 class SuggestBox : public Ui::BoxContent {
 public:
@@ -312,6 +382,10 @@ void PanelController::showProgress() {
 	_settings->availableAt = 0;
 	ClearSuggestStart(_session);
 
+	_etaStarted = 0;
+	_etaLastLeft = 0;
+	_etaText.clear();
+
 	_panel->setTitle(tr::lng_export_progress_title());
 
 	auto progress = base::make_unique_q<ProgressWidget>(
@@ -410,6 +484,22 @@ void PanelController::updateState(State &&state) {
 		createPanel();
 	}
 	_state = std::move(state);
+	if (const auto process = std::get_if<ProcessingState>(&_state)) {
+		const auto left = EstimateTimeLeft(
+			_etaStarted,
+			_etaLastLeft,
+			*process);
+		_etaText = left.isEmpty()
+			? QString()
+			: tr::lng_auction_join_time_left(
+				tr::now,
+				lt_time,
+				left);
+	} else {
+		_etaStarted = 0;
+		_etaLastLeft = 0;
+		_etaText.clear();
+	}
 	if (const auto apiError = std::get_if<ApiErrorState>(&_state)) {
 		showError(*apiError);
 	} else if (const auto error = std::get_if<OutputErrorState>(&_state)) {

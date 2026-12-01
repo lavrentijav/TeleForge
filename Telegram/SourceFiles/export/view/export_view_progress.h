@@ -49,6 +49,7 @@ private:
 
 	base::unique_qptr<Ui::FadeWrap<Ui::LinkButton>> _skipFile;
 	QPointer<Ui::FlatLabel> _about;
+	QPointer<Ui::FlatLabel> _timeLeft;
 	base::unique_qptr<Ui::RoundButton> _cancel;
 	base::unique_qptr<Ui::RoundButton> _done;
 	rpl::event_stream<> _doneClicks;

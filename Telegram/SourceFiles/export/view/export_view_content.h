@@ -27,6 +27,9 @@ struct Content {
 
 	std::vector<Row> rows;
 
+	// Human readable time left, based on the current export speed.
+	QString timeLeft;
+
 	static const QString kDoneId;
 
 };

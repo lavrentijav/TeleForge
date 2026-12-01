@@ -54,7 +54,11 @@ public:
 	auto progressState() const {
 		return ContentFromState(
 			_settings.get(),
-			rpl::single(_state) | rpl::then(_process->state()));
+			rpl::single(_state) | rpl::then(_process->state())
+		) | rpl::map([this](Content content) {
+			content.timeLeft = _etaText;
+			return content;
+		});
 	}
 
 private:
@@ -82,6 +86,10 @@ private:
 	base::weak_qptr<Ui::BoxContent> _confirmStopBox;
 	rpl::event_stream<rpl::producer<>> _panelCloseEvents;
 	bool _stopRequested = false;
+
+	crl::time _etaStarted = 0;
+	int _etaLastLeft = 0;
+	QString _etaText;
 	rpl::lifetime _lifetime;
 
 };

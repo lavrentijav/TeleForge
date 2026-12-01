@@ -1,6 +1,6 @@
 /*
-This file is part of Telegram Desktop,
-the official desktop application for the Telegram messaging service.
+This file is part of the Telegram Desktop application
+for the Telegram messaging service.
 
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
@@ -13,9 +13,30 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "main/main_account.h"
 #include "ui/layers/box_content.h"
+#include "base/call_delayed.h"
 #include "base/unixtime.h"
 
 namespace Export {
+namespace {
+
+constexpr auto kMaxQueuedExports = 64;
+constexpr auto kStartNextDelay = crl::time(2000);
+
+[[nodiscard]] uint64 InputPeerKey(const MTPInputPeer &peer) {
+	const auto id = peer.match(
+	[](const MTPDinputPeerUser &data) {
+		return uint64(data.vuser_id().v);
+	}, [](const MTPDinputPeerChat &data) {
+		return uint64(data.vchat_id().v);
+	}, [](const MTPDinputPeerChannel &data) {
+		return uint64(data.vchannel_id().v);
+	}, [](const auto &) {
+		return uint64(0);
+	});
+	return (uint64(int(peer.type())) << 32) ^ id;
+}
+
+} // namespace
 
 Manager::Manager() = default;
 
@@ -29,30 +50,68 @@ void Manager::startTopic(
 		not_null<PeerData*> peer,
 		MsgId topicRootId,
 		const QString &topicTitle) {
-	if (_panel) {
-		_panel->activatePanel();
-		return;
+	auto request = QueuedExport{
+		.session = &peer->session(),
+		.peer = peer->input(),
+		.topicRootId = topicRootId,
+		.topicPeerId = uint64(peer->id.value),
+		.topicTitle = topicTitle,
+	};
+	if (_controller) {
+		enqueue(std::move(request));
+	} else {
+		startQueued(std::move(request));
 	}
-	_controller = std::make_unique<Controller>(
-		&peer->session().mtp(),
-		peer->input(),
-		int32(topicRootId.bare),
-		uint64(peer->id.value),
-		topicTitle);
-	setupPanel(&peer->session());
 }
 
 void Manager::start(
 		not_null<Main::Session*> session,
 		const MTPInputPeer &singlePeer) {
-	if (_panel) {
-		_panel->activatePanel();
+	auto request = QueuedExport{
+		.session = session,
+		.peer = singlePeer,
+	};
+	if (_controller) {
+		enqueue(std::move(request));
+	} else {
+		startQueued(std::move(request));
+	}
+}
+
+void Manager::enqueue(QueuedExport &&request) {
+	if (!request.session || _queue.size() >= kMaxQueuedExports) {
 		return;
 	}
-	_controller = std::make_unique<Controller>(
-		&session->mtp(),
-		singlePeer);
-	setupPanel(session);
+	const auto key = InputPeerKey(request.peer);
+	for (const auto &queued : _queue) {
+		if (queued.session == request.session
+			&& queued.topicRootId == request.topicRootId
+			&& InputPeerKey(queued.peer) == key) {
+			return;
+		}
+	}
+	_queue.push_back(std::move(request));
+	LOG(("Export Info: Queued export request, %1 pending."
+		).arg(int(_queue.size())));
+}
+
+void Manager::startQueued(QueuedExport &&request) {
+	Expects(_controller == nullptr);
+
+	if (!request.session) {
+		return;
+	}
+	_controller = request.topicRootId
+		? std::make_unique<Controller>(
+			&request.session->mtp(),
+			request.peer,
+			int32(request.topicRootId.bare),
+			request.topicPeerId,
+			request.topicTitle)
+		: std::make_unique<Controller>(
+			&request.session->mtp(),
+			request.peer);
+	setupPanel(request.session);
 }
 
 void Manager::setupPanel(not_null<Main::Session*> session) {
@@ -73,6 +132,36 @@ void Manager::setupPanel(not_null<Main::Session*> session) {
 		LOG(("Export Info: Stop requested."));
 		stop();
 	}, _controller->lifetime());
+
+	_controller->state(
+	) | rpl::filter([](const State &state) {
+		return v::is<FinishedState>(state)
+			|| v::is<CancelledState>(state)
+			|| v::is<ApiErrorState>(state)
+			|| v::is<OutputErrorState>(state);
+	}) | rpl::on_next([=] {
+		scheduleNext();
+	}, _panel->lifetime());
+}
+
+void Manager::scheduleNext() {
+	if (_startingNext || _queue.empty() || !_controller) {
+		return;
+	}
+	_startingNext = true;
+	const auto session = _queue.front().session;
+	base::call_delayed(kStartNextDelay, session, [=] {
+		_startingNext = false;
+		if (_queue.empty()) {
+			return;
+		}
+		auto next = std::move(_queue.front());
+		_queue.erase(_queue.begin());
+		LOG(("Export Info: Starting queued export, %1 left."
+			).arg(int(_queue.size())));
+		reset();
+		startQueued(std::move(next));
+	});
 }
 
 rpl::producer<View::PanelController*> Manager::currentView(
@@ -105,6 +194,11 @@ void Manager::stopWithConfirmation(Fn<void()> callback) {
 }
 
 void Manager::stop() {
+	_queue.clear();
+	reset();
+}
+
+void Manager::reset() {
 	if (_panel) {
 		LOG(("Export Info: Destroying."));
 		_panel = nullptr;

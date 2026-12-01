@@ -269,6 +269,14 @@ ProgressWidget::ProgressWidget(
 			st::exportAboutLabel),
 		st::exportAboutPadding);
 
+	_timeLeft = _body->add(
+		object_ptr<Ui::FlatLabel>(
+			this,
+			QString(),
+			st::exportAboutLabel),
+		st::exportAboutPadding);
+	_timeLeft->hide();
+
 	std::move(
 		content
 	) | rpl::on_next([=](Content &&content) {
@@ -311,6 +319,13 @@ void ProgressWidget::setupBottomButton(not_null<Ui::RoundButton*> button) {
 void ProgressWidget::updateState(Content &&content) {
 	if (!content.rows.empty() && content.rows[0].id == Content::kDoneId) {
 		showDone();
+	}
+
+	if (content.timeLeft.isEmpty()) {
+		_timeLeft->hide();
+	} else {
+		_timeLeft->setText(content.timeLeft);
+		_timeLeft->show();
 	}
 
 	const auto wasCount = _rows.size();
@@ -358,6 +373,9 @@ void ProgressWidget::showDone() {
 	_skipFile->hide(anim::type::instant);
 	_fileShowSkipTimer.cancel();
 	_about->setText(tr::lng_export_about_done(tr::now));
+	if (_timeLeft) {
+		_timeLeft->hide();
+	}
 	_done = base::make_unique_q<Ui::RoundButton>(
 		this,
 		tr::lng_export_done(),

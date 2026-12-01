@@ -7,6 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "data/data_msg_id.h"
+
+#include <vector>
+
 class PeerData;
 
 namespace Ui {
@@ -39,6 +43,10 @@ public:
 		MsgId topicRootId,
 		const QString &topicTitle);
 
+	[[nodiscard]] int queuedCount() const {
+		return int(_queue.size());
+	}
+
 	[[nodiscard]] rpl::producer<View::PanelController*> currentView() const;
 	[[nodiscard]] bool inProgress() const;
 	[[nodiscard]] bool inProgress(not_null<Main::Session*> session) const;
@@ -46,11 +54,25 @@ public:
 	void stop();
 
 private:
+	struct QueuedExport {
+		Main::Session *session = nullptr;
+		MTPInputPeer peer;
+		MsgId topicRootId = 0;
+		uint64 topicPeerId = 0;
+		QString topicTitle;
+	};
+
+	void enqueue(QueuedExport &&request);
+	void startQueued(QueuedExport &&request);
+	void scheduleNext();
+	void reset();
 	void setupPanel(not_null<Main::Session*> session);
 
 	std::unique_ptr<Controller> _controller;
 	std::unique_ptr<View::PanelController> _panel;
 	rpl::event_stream<View::PanelController*> _viewChanges;
+	std::vector<QueuedExport> _queue;
+	bool _startingNext = false;
 
 };
 
