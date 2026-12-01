@@ -612,6 +612,12 @@ struct ApiWrap::ChatProcess : AbstractMessagesProcess {
 	// Some peers return an empty page for a request wrapped in a message
 	// range, so the first empty answer is retried without the wrapper.
 	bool ignoreSplitRanges = false;
+
+	// The next history page is requested while the current one is still
+	// saving its media, so the network request doesn't wait for files.
+	std::optional<Data::MessagesSlice> prefetched;
+	bool prefetchedLast = false;
+	bool requesting = false;
 };
 
 struct ApiWrap::TopicProcess : AbstractMessagesProcess {
@@ -2343,6 +2349,11 @@ void ApiWrap::appendChatsSlice(
 void ApiWrap::requestMessagesSlice() {
 	Expects(_chatProcess != nullptr);
 
+	if (_chatProcess->requesting) {
+		return;
+	}
+	_chatProcess->requesting = true;
+
 	const auto count = _chatProcess->info.messagesCountPerSplit[
 		_chatProcess->localSplitIndex];
 	if (_chatProcess->largestIdPlusOne == 1) {
@@ -2362,10 +2373,12 @@ void ApiWrap::requestMessagesSlice() {
 		[=](const MTPmessages_Messages &result) {
 		Expects(_chatProcess != nullptr);
 
+		_chatProcess->requesting = false;
 		result.match([&](const MTPDmessages_messagesNotModified &data) {
 			error("Unexpected messagesNotModified received.");
 		}, [&](const auto &data) {
-			if constexpr (MTPDmessages_messages::Is<decltype(data)>()) {
+			const auto last = MTPDmessages_messages::Is<decltype(data)>();
+			if (last) {
 				_chatProcess->lastSlice = true;
 			}
 			if (data.vmessages().v.isEmpty()
@@ -2378,12 +2391,23 @@ void ApiWrap::requestMessagesSlice() {
 				requestMessagesSlice();
 				return;
 			}
-			startMessagesSlice(Data::ParseMessagesSlice(
+			auto slice = Data::ParseMessagesSlice(
 				_chatProcess->context,
 				data.vmessages(),
 				data.vusers(),
 				data.vchats(),
-				_chatProcess->info.relativePath));
+				_chatProcess->info.relativePath);
+			if (_chatProcess->slice.has_value()) {
+				// The current slice is still saving media: keep the next page
+				// until it is written.
+				_chatProcess->prefetched = std::move(slice);
+				_chatProcess->prefetchedLast = last;
+				if (last) {
+					_chatProcess->lastSlice = false;
+				}
+			} else {
+				startMessagesSlice(std::move(slice));
+			}
 		});
 	});
 }
@@ -2538,6 +2562,14 @@ void ApiWrap::startMessagesSlice(Data::MessagesSlice &&slice) {
 	if (slice.list.empty()) {
 		process->lastSlice = true;
 	}
+	if (_chatProcess) {
+		_chatProcess->requesting = false;
+		if (!slice.list.empty()) {
+			// Advance the paging offset immediately, so the next page can be
+			// requested while this one is still downloading its media.
+			_chatProcess->largestIdPlusOne = slice.list.back().id + 1;
+		}
+	}
 	process->slice = std::move(slice);
 	process->hydrationIndex = 0;
 	process->fileIndex = 0;
@@ -2546,6 +2578,12 @@ void ApiWrap::startMessagesSlice(Data::MessagesSlice &&slice) {
 	process->messageFileWorkMessageIndex = -1;
 
 	resumeMessagesSlice();
+
+	if (_chatProcess
+		&& !_chatProcess->lastSlice
+		&& !_chatProcess->prefetched) {
+		requestMessagesSlice();
+	}
 }
 
 void ApiWrap::resumeMessagesSlice() {
@@ -3018,7 +3056,6 @@ void ApiWrap::finishMessagesSlice() {
 
 	auto slice = *base::take(_chatProcess->slice);
 	if (!slice.list.empty()) {
-		_chatProcess->largestIdPlusOne = slice.list.back().id + 1;
 		const auto splitIndex = _chatProcess->info.splits[
 			_chatProcess->localSplitIndex];
 		if (splitIndex < 0) {
@@ -3033,8 +3070,17 @@ void ApiWrap::finishMessagesSlice() {
 			< _chatProcess->info.splits.size())) {
 		_chatProcess->lastSlice = false;
 		_chatProcess->largestIdPlusOne = 1;
+		// A prefetched page belongs to the previous split range.
+		_chatProcess->prefetched.reset();
+		_chatProcess->prefetchedLast = false;
 	}
-	if (!_chatProcess->lastSlice) {
+	if (_chatProcess->prefetched) {
+		auto next = std::move(*_chatProcess->prefetched);
+		_chatProcess->prefetched.reset();
+		_chatProcess->lastSlice = _chatProcess->prefetchedLast;
+		_chatProcess->prefetchedLast = false;
+		startMessagesSlice(std::move(next));
+	} else if (!_chatProcess->lastSlice) {
 		requestMessagesSlice();
 	} else {
 		finishMessages();
