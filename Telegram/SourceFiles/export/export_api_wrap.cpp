@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/bytes.h"
 #include "base/options.h"
 #include "base/random.h"
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QFile>
 #include <set>
 #include <deque>
@@ -29,6 +30,8 @@ constexpr auto kFileRequestsCount = 3;
 // (up to kFileProcessesMaxLimit) with the TELEFORGE_EXPORT_FILES env var.
 constexpr auto kFileProcessesDefaultLimit = 8;
 constexpr auto kFileProcessesMaxLimit = 32;
+// How many content hashes are remembered for cross-id deduplication.
+constexpr auto kContentIndexSize = 100000;
 //constexpr auto kFileNextRequestDelay = crl::time(20);
 constexpr auto kChatsSliceLimit = 100;
 constexpr auto kMessagesSliceLimit = 100;
@@ -554,6 +557,9 @@ struct ApiWrap::FileProcess {
 	std::deque<Request> requests;
 	mtpRequestId requestId = 0;
 	bool finished = false;
+
+	// SHA-256 of the written content, fed in file order as chunks are saved.
+	QCryptographicHash hasher{QCryptographicHash::Sha256};
 
 	// Key of this file in the in-flight registry, so concurrent requests for
 	// the same file attach to one download instead of starting another.
@@ -3884,8 +3890,32 @@ void ApiWrap::filePartFinish(
 	}
 	guard->finished = true;
 	filePartCancelPending(*guard);
-	if (!relativePath.isEmpty()) {
-		_fileCache->save(guard->location, relativePath);
+	auto finalPath = relativePath;
+	if (!finalPath.isEmpty() && !guard->file.empty()) {
+		const auto hash = guard->hasher.result();
+		const auto it = _contentPaths.find(hash);
+		if (it != end(_contentPaths) && it->second != finalPath) {
+			// The same bytes are already stored under another Telegram id;
+			// drop this copy and point everything to the stored file.
+			guard->file.close();
+			if (QFile::remove(_settings->path + finalPath)) {
+				finalPath = it->second;
+				++_dedupFilesSaved;
+				LOG(("Export Info: Deduplicated media, %1 saved."
+					).arg(_dedupFilesSaved));
+			}
+		} else if (it == end(_contentPaths)) {
+			_contentPaths.emplace(hash, finalPath);
+			_contentOrder.push_back(hash);
+			while (_contentOrder.size() > kContentIndexSize) {
+				const auto oldest = _contentOrder.front();
+				_contentOrder.pop_front();
+				_contentPaths.erase(oldest);
+			}
+		}
+	}
+	if (!finalPath.isEmpty()) {
+		_fileCache->save(guard->location, finalPath);
 	}
 	_takenPaths.erase(guard->relativePath);
 	if (const auto i = _activeFiles.find(guard->activeKey)
@@ -3893,7 +3923,7 @@ void ApiWrap::filePartFinish(
 		_activeFiles.erase(i);
 	}
 	if (_fileProcessesAdaptive
-		&& !relativePath.isEmpty()
+		&& !finalPath.isEmpty()
 		&& _fileProcessesLimit < _fileProcessesMax) {
 		// Ramp up concurrency on successful downloads.
 		++_fileProcessesLimit;
@@ -3921,7 +3951,7 @@ void ApiWrap::filePartFinish(
 	++_fileFinishDepth;
 	for (auto &done : doneList) {
 		if (done) {
-			done(relativePath);
+			done(finalPath);
 		}
 	}
 	--_fileFinishDepth;
@@ -4030,6 +4060,7 @@ void ApiWrap::filePartDone(
 				ioError(result);
 				return;
 			}
+			process->hasher.addData(bytes);
 			requests.pop_front();
 		}
 

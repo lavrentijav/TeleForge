@@ -28,6 +28,8 @@ public:
 
 	[[nodiscard]] Result writeBlock(const QByteArray &block);
 
+	void close();
+
 	[[nodiscard]] static QString PrepareRelativePath(
 		const QString &folder,
 		const QString &suggested);

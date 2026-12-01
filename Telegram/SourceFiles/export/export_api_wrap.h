@@ -11,9 +11,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer_id.h"
 
 #include <map>
+#include <deque>
 #include <memory>
 #include <utility>
 #include <vector>
+#include <QtCore/QByteArray>
 
 namespace Export {
 namespace Data {
@@ -385,6 +387,13 @@ private:
 	// concurrent files never write into the same path. Released once the file
 	// is on disk, after which the usual exists() check takes over.
 	base::flat_set<QString> _takenPaths;
+
+	// SHA-256 -> relative path of the first stored copy. Used to keep a single
+	// physical file for identical content that arrives under different
+	// Telegram ids. Bounded by kContentIndexSize.
+	std::map<QByteArray, QString> _contentPaths;
+	std::deque<QByteArray> _contentOrder;
+	uint64 _dedupFilesSaved = 0;
 
 	// While a download with attached waiters finishes, its completion callbacks
 	// run one by one. Defer the slice finalization until all of them applied

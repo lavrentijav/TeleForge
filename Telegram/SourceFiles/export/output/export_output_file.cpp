@@ -38,6 +38,12 @@ Result File::writeBlock(const QByteArray &block) {
 	return result;
 }
 
+void File::close() {
+	if (_file) {
+		_file->close();
+	}
+}
+
 Result File::writeBlockAttempt(const QByteArray &block) {
 	if (_stats && !_inStats) {
 		_inStats = true;
