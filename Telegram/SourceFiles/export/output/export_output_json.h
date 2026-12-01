@@ -76,6 +76,16 @@ private:
 		Left,
 	};
 
+	struct ChatEntry {
+		Data::Utf8String name;
+		Data::Utf8String type;
+		QByteArray bareId;
+		bool isLeft = false;
+		QString relativePath;
+		int messagesCount = 0;
+		std::vector<QString> chunks;
+	};
+
 	[[nodiscard]] QByteArray pushNesting(Context::Type type);
 	[[nodiscard]] QByteArray prepareObjectItemStart(const QByteArray &key);
 	[[nodiscard]] QByteArray prepareArrayItemStart();
@@ -98,15 +108,35 @@ private:
 		const QByteArray &about);
 	[[nodiscard]] Result writeChatsEnd();
 
+	[[nodiscard]] Result ensureChatChunk();
+	[[nodiscard]] Result closeChatChunk();
+	[[nodiscard]] Result flushChatBlock(QByteArray &block);
+	[[nodiscard]] Result writeChatsIndex();
+	[[nodiscard]] Result writeManifest();
+	[[nodiscard]] Result writeChatInfo(const ChatEntry &entry);
+
 	Settings _settings;
 	Environment _environment;
 	Stats *_stats = nullptr;
 
+	// Stream for the account-level result.json.
 	Context _context;
 	bool _currentNestingHadItem = false;
 	DialogsMode _dialogsMode = DialogsMode::None;
-
 	std::unique_ptr<File> _output;
+
+	// Stream for the current per-chat messages chunk.
+	Context _chatContext;
+	bool _chatHadItem = false;
+	bool _chatChunkOpen = false;
+	int _chatChunkIndex = 0;
+	int _chatMessagesInChunk = 0;
+	std::unique_ptr<File> _chatOutput;
+
+	ChatEntry _currentChat;
+	std::vector<ChatEntry> _pendingChats;
+	int _chatsTotal = 0;
+	bool _chatsIndexWritten = false;
 
 };
 

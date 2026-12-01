@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/output/export_output_json.h"
 
 #include "export/output/export_output_result.h"
+#include "export/output/export_output_stats.h"
 #include "export/data/export_data_types.h"
 #include "core/utils.h"
 
@@ -22,6 +23,9 @@ namespace Output {
 namespace {
 
 using Context = details::JsonContext;
+
+// Messages per JSON chunk file.
+constexpr auto kMessageChunkSize = 5000;
 
 struct RichSerializeContext {
 	Context &json;
@@ -2467,10 +2471,9 @@ Result JsonWriter::start(
 	_environment = environment;
 	_stats = stats;
 	_output = fileWithRelativePath(mainFileRelativePath());
-	if (_settings.onlySinglePeer()) {
-		return Result::Success();
-	}
 	auto block = pushNesting(Context::kObject);
+	block.append(prepareObjectItemStart("version"));
+	block.append("1");
 	block.append(prepareObjectItemStart("about"));
 	block.append(SerializeString(_environment.aboutTelegram));
 	return _output->writeBlock(block);
@@ -2946,13 +2949,6 @@ Result JsonWriter::writeDialogsStart(const Data::DialogsInfo &data) {
 Result JsonWriter::writeDialogStart(const Data::DialogInfo &data) {
 	Expects(_output != nullptr);
 
-	if (!_settings.onlySinglePeer()) {
-		const auto result = validateDialogsMode(data.isLeftChannel);
-		if (!result) {
-			return result;
-		}
-	}
-
 	using Type = Data::DialogInfo::Type;
 	const auto TypeString = [](Type type) {
 		switch (type) {
@@ -2971,23 +2967,26 @@ Result JsonWriter::writeDialogStart(const Data::DialogInfo &data) {
 		Unexpected("Dialog type in TypeString.");
 	};
 
-	auto block = _settings.onlySinglePeer()
-		? QByteArray()
-		: prepareArrayItemStart();
-	block.append(pushNesting(Context::kObject));
+	_currentChat = ChatEntry();
 	if (data.type != Type::Self
 		&& data.type != Type::Replies
 		&& data.type != Type::VerifyCodes) {
-		block.append(prepareObjectItemStart("name")
-			+ StringAllowNull(data.name));
+		_currentChat.name = data.name;
 	}
-	block.append(prepareObjectItemStart("type")
-		+ StringAllowNull(TypeString(data.type)));
-	block.append(prepareObjectItemStart("id")
-		+ Data::NumberToString(Data::PeerToBareId(data.peerId)));
-	block.append(prepareObjectItemStart("messages"));
-	block.append(pushNesting(Context::kArray));
-	return _output->writeBlock(block);
+	_currentChat.type = TypeString(data.type);
+	_currentChat.bareId = Data::NumberToString(Data::PeerToBareId(data.peerId));
+	_currentChat.isLeft = data.isLeftChannel;
+	_currentChat.relativePath = u"chats/chat_%1"_q.arg(
+		++_chatsTotal, 3, 10, QChar('0'));
+	_currentChat.messagesCount = 0;
+	_currentChat.chunks.clear();
+	_chatChunkIndex = 0;
+	_chatMessagesInChunk = 0;
+	_chatChunkOpen = false;
+	_chatHadItem = false;
+	_chatContext.nesting.clear();
+	_chatOutput = nullptr;
+	return Result::Success();
 }
 
 Result JsonWriter::validateDialogsMode(bool isLeftChannel) {
@@ -3017,27 +3016,207 @@ Result JsonWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 		if (Data::SkipMessageByDate(message, _settings)) {
 			continue;
 		}
-		block.append(prepareArrayItemStart() + SerializeMessage(
-			_context,
+		if (!_chatChunkOpen) {
+			if (const auto result = ensureChatChunk(); !result) {
+				return result;
+			}
+		} else if (_chatMessagesInChunk >= kMessageChunkSize) {
+			if (const auto result = flushChatBlock(block); !result) {
+				return result;
+			}
+			if (const auto result = closeChatChunk(); !result) {
+				return result;
+			}
+			if (const auto result = ensureChatChunk(); !result) {
+				return result;
+			}
+		}
+		_chatContext.nesting.assign(1, Context::kArray);
+		block.append(_chatHadItem ? ",\n" : "\n");
+		block.append(Indentation(_chatContext));
+		block.append(SerializeMessage(
+			_chatContext,
 			message,
 			data.peers,
 			_environment.internalLinksDomain));
+		_chatContext.nesting.clear();
+		_chatHadItem = true;
+		++_chatMessagesInChunk;
+		++_currentChat.messagesCount;
 	}
-	return block.isEmpty() ? Result::Success() : _output->writeBlock(block);
+	return flushChatBlock(block);
 }
 
 Result JsonWriter::writeDialogEnd() {
 	Expects(_output != nullptr);
 
-	auto block = popNesting();
-	return _output->writeBlock(block + popNesting());
+	if (const auto result = closeChatChunk(); !result) {
+		return result;
+	}
+	_pendingChats.push_back(std::move(_currentChat));
+	_currentChat = ChatEntry();
+	return Result::Success();
 }
 
 Result JsonWriter::writeDialogsEnd() {
-	if (_settings.onlySinglePeer()) {
+	if (_chatsIndexWritten) {
 		return Result::Success();
 	}
-	return writeChatsEnd();
+	_chatsIndexWritten = true;
+	return writeChatsIndex();
+}
+
+Result JsonWriter::ensureChatChunk() {
+	if (_chatChunkOpen) {
+		return Result::Success();
+	}
+	const auto name = u"messages_%1.json"_q.arg(
+		++_chatChunkIndex, 4, 10, QChar('0'));
+	_chatOutput = fileWithRelativePath(
+		_currentChat.relativePath + '/' + name);
+	_chatChunkOpen = true;
+	_chatHadItem = false;
+	_chatMessagesInChunk = 0;
+	_chatContext.nesting.clear();
+	_currentChat.chunks.push_back(name);
+	return _chatOutput->writeBlock("[");
+}
+
+Result JsonWriter::closeChatChunk() {
+	if (!_chatChunkOpen) {
+		return Result::Success();
+	}
+	_chatChunkOpen = false;
+	const auto result = _chatOutput->writeBlock("\n]");
+	_chatOutput = nullptr;
+	return result;
+}
+
+Result JsonWriter::flushChatBlock(QByteArray &block) {
+	if (block.isEmpty()) {
+		return Result::Success();
+	}
+	const auto result = _chatOutput->writeBlock(block);
+	block.clear();
+	return result;
+}
+
+Result JsonWriter::writeChatsIndex() {
+	if (_pendingChats.empty()) {
+		return Result::Success();
+	}
+	const auto serializeEntry = [&](const ChatEntry &entry) {
+		auto chunks = QByteArray("[");
+		for (auto i = 0; i != int(entry.chunks.size()); ++i) {
+			if (i) {
+				chunks.append(',');
+			}
+			chunks.append(SerializeString(entry.chunks[i].toUtf8()));
+		}
+		chunks.append(']');
+		return SerializeObject(_context, {
+			{ "id", entry.bareId },
+			{ "name", StringAllowNull(entry.name) },
+			{ "type", StringAllowNull(entry.type) },
+			{ "is_left", entry.isLeft ? QByteArray("true") : QByteArray() },
+			{
+				"relative_path",
+				SerializeString(entry.relativePath.toUtf8())
+			},
+			{ "messages_count", Data::NumberToString(entry.messagesCount) },
+			{ "messages_chunks", chunks },
+		});
+	};
+	const auto writeList = [&](
+			const QByteArray &key,
+			const QByteArray &about,
+			bool left) -> Result {
+		auto any = false;
+		for (const auto &entry : _pendingChats) {
+			if (entry.isLeft == left) {
+				any = true;
+				break;
+			}
+		}
+		if (!any) {
+			return Result::Success();
+		}
+		auto block = prepareObjectItemStart(key);
+		block.append(pushNesting(Context::kObject));
+		block.append(prepareObjectItemStart("about"));
+		block.append(SerializeString(about));
+		block.append(prepareObjectItemStart("list"));
+		block.append(pushNesting(Context::kArray));
+		for (const auto &entry : _pendingChats) {
+			if (entry.isLeft != left) {
+				continue;
+			}
+			block.append(prepareArrayItemStart());
+			block.append(serializeEntry(entry));
+		}
+		block.append(popNesting());
+		block.append(popNesting());
+		return _output->writeBlock(block);
+	};
+	if (const auto result = writeList("chats", _environment.aboutChats, false)
+		; !result) {
+		return result;
+	}
+	return writeList("left_chats", _environment.aboutLeftChats, true);
+}
+
+Result JsonWriter::writeChatInfo(const ChatEntry &entry) {
+	auto object = QJsonObject();
+	object["id"] = QString::fromUtf8(entry.bareId);
+	if (!entry.name.isEmpty()) {
+		object["name"] = QString::fromUtf8(entry.name);
+	}
+	object["type"] = QString::fromUtf8(entry.type);
+	object["is_left"] = entry.isLeft;
+	object["messages_count"] = entry.messagesCount;
+	auto chunks = QJsonArray();
+	for (const auto &chunk : entry.chunks) {
+		chunks.append(chunk);
+	}
+	object["messages_chunks"] = chunks;
+	auto file = fileWithRelativePath(entry.relativePath + "/info.json");
+	return file->writeBlock(QJsonDocument(object).toJson(QJsonDocument::Indented));
+}
+
+Result JsonWriter::writeManifest() {
+	auto root = QJsonObject();
+	root["version"] = 1;
+	root["about"] = QString::fromUtf8(_environment.aboutTelegram);
+	auto chats = QJsonArray();
+	for (const auto &entry : _pendingChats) {
+		auto object = QJsonObject();
+		object["id"] = QString::fromUtf8(entry.bareId);
+		if (!entry.name.isEmpty()) {
+			object["name"] = QString::fromUtf8(entry.name);
+		}
+		object["type"] = QString::fromUtf8(entry.type);
+		object["is_left"] = entry.isLeft;
+		object["relative_path"] = entry.relativePath;
+		object["messages_count"] = entry.messagesCount;
+		auto chunks = QJsonArray();
+		for (const auto &chunk : entry.chunks) {
+			chunks.append(chunk);
+		}
+		object["messages_chunks"] = chunks;
+		chats.append(object);
+		if (const auto result = writeChatInfo(entry); !result) {
+			return result;
+		}
+	}
+	root["chats"] = chats;
+	if (_stats) {
+		auto stats = QJsonObject();
+		stats["files"] = double(_stats->filesCount());
+		stats["bytes"] = double(_stats->bytesCount());
+		root["stats"] = stats;
+	}
+	auto file = fileWithRelativePath("manifest.json");
+	return file->writeBlock(QJsonDocument(root).toJson(QJsonDocument::Indented));
 }
 
 Result JsonWriter::writeChatsStart(
@@ -3063,9 +3242,14 @@ Result JsonWriter::writeChatsEnd() {
 Result JsonWriter::finish() {
 	Expects(_output != nullptr);
 
-	if (_settings.onlySinglePeer()) {
-		Assert(_context.nesting.empty());
-		return Result::Success();
+	if (!_chatsIndexWritten) {
+		_chatsIndexWritten = true;
+		if (const auto result = writeChatsIndex(); !result) {
+			return result;
+		}
+	}
+	if (const auto result = writeManifest(); !result) {
+		return result;
 	}
 	auto block = popNesting();
 	Assert(_context.nesting.empty());
@@ -3073,7 +3257,7 @@ Result JsonWriter::finish() {
 }
 
 QString JsonWriter::mainFilePath() {
-	return pathWithRelativePath(mainFileRelativePath());
+	return pathWithRelativePath("manifest.json");
 }
 
 QString JsonWriter::mainFileRelativePath() const {
