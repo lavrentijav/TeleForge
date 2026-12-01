@@ -3739,6 +3739,7 @@ bool ApiWrap::writePreloadedFile(
 		} else {
 			ioError(result);
 		}
+		_takenPaths.erase(process->relativePath);
 		return true;
 	}
 	return false;
@@ -3868,6 +3869,7 @@ void ApiWrap::filePartFinish(
 	if (!relativePath.isEmpty()) {
 		_fileCache->save(guard->location, relativePath);
 	}
+	_takenPaths.erase(guard->relativePath);
 	if (const auto i = _activeFiles.find(guard->activeKey)
 		; i != end(_activeFiles) && i->second == guard) {
 		_activeFiles.erase(i);

@@ -381,8 +381,9 @@ private:
 	std::map<std::pair<uint64, uint64>, std::shared_ptr<FileProcess>>
 		_activeFiles;
 
-	// Relative paths already claimed in this export, so concurrent downloads
-	// never write two different files into the same path.
+	// Relative paths claimed by downloads that are still in flight, so
+	// concurrent files never write into the same path. Released once the file
+	// is on disk, after which the usual exists() check takes over.
 	base::flat_set<QString> _takenPaths;
 
 	// While a download with attached waiters finishes, its completion callbacks
