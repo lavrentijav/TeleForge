@@ -224,18 +224,33 @@ void ResolveSettings(not_null<Main::Session*> session, Settings &settings) {
 
 PanelController::PanelController(
 	not_null<Main::Session*> session,
-	not_null<Controller*> process)
+	not_null<Controller*> process,
+	const Settings &initialSettings,
+	bool autoStart)
 : _session(session)
 , _process(process)
-, _settings(
-	std::make_unique<Settings>(_session->local().readExportSettings()))
-, _saveSettingsTimer([=] { saveSettings(); }) {
+, _settings(std::make_unique<Settings>(autoStart
+	? initialSettings
+	: _session->local().readExportSettings()))
+, _saveSettingsTimer([=] { saveSettings(); })
+, _autoStart(autoStart) {
 	ResolveSettings(session, *_settings);
 
 	_process->state(
 	) | rpl::on_next([=](State &&state) {
 		updateState(std::move(state));
 	}, _lifetime);
+}
+
+Settings PanelController::templateSettings() const {
+	auto result = *_settings;
+	result.singlePeer = MTP_inputPeerEmpty();
+	result.singlePeerFrom = result.singlePeerTill = 0;
+	result.singleTopicRootId = 0;
+	result.singleTopicPeerId = 0;
+	result.singleTopicTitle.clear();
+	result.availableAt = 0;
+	return result;
 }
 
 PanelController::~PanelController() {
@@ -271,7 +286,12 @@ void PanelController::createPanel() {
 	}, _panel->lifetime());
 	_panelCloseEvents.fire(_panel->closeEvents());
 
-	showSettings();
+	if (_autoStart) {
+		showProgress();
+		_process->startExport(*_settings, PrepareEnvironment(_session));
+	} else {
+		showSettings();
+	}
 }
 
 void PanelController::showSettings() {

@@ -90,6 +90,12 @@ void Manager::enqueue(QueuedExport &&request) {
 			return;
 		}
 	}
+	// Reuse the options of the export that is currently running and start
+	// this one automatically when the queue reaches it.
+	if (_panel) {
+		request.settings = _panel->templateSettings();
+	}
+	request.autoStart = true;
 	_queue.push_back(std::move(request));
 	LOG(("Export Info: Queued export request, %1 pending."
 		).arg(int(_queue.size())));
@@ -111,13 +117,18 @@ void Manager::startQueued(QueuedExport &&request) {
 		: std::make_unique<Controller>(
 			&request.session->mtp(),
 			request.peer);
-	setupPanel(request.session);
+	setupPanel(request.session, request.settings, request.autoStart);
 }
 
-void Manager::setupPanel(not_null<Main::Session*> session) {
+void Manager::setupPanel(
+		not_null<Main::Session*> session,
+		const Settings &settings,
+		bool autoStart) {
 	_panel = std::make_unique<View::PanelController>(
 		session,
-		_controller.get());
+		_controller.get(),
+		settings,
+		autoStart);
 	session->account().sessionChanges(
 	) | rpl::filter([=](Main::Session *value) {
 		return (value != session);

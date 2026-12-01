@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "data/data_msg_id.h"
+#include "export/export_settings.h"
 
 #include <vector>
 
@@ -60,13 +61,18 @@ private:
 		MsgId topicRootId = 0;
 		uint64 topicPeerId = 0;
 		QString topicTitle;
+		Settings settings;
+		bool autoStart = false;
 	};
 
 	void enqueue(QueuedExport &&request);
 	void startQueued(QueuedExport &&request);
 	void scheduleNext();
 	void reset();
-	void setupPanel(not_null<Main::Session*> session);
+	void setupPanel(
+		not_null<Main::Session*> session,
+		const Settings &settings,
+		bool autoStart);
 
 	std::unique_ptr<Controller> _controller;
 	std::unique_ptr<View::PanelController> _panel;

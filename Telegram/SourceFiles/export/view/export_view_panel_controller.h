@@ -38,8 +38,12 @@ class PanelController {
 public:
 	PanelController(
 		not_null<Main::Session*> session,
-		not_null<Controller*> process);
+		not_null<Controller*> process,
+		const Settings &initialSettings,
+		bool autoStart);
 	~PanelController();
+
+	[[nodiscard]] Settings templateSettings() const;
 
 	[[nodiscard]] Main::Session &session() const {
 		return *_session;
@@ -89,6 +93,7 @@ private:
 	base::weak_qptr<Ui::BoxContent> _confirmStopBox;
 	rpl::event_stream<rpl::producer<>> _panelCloseEvents;
 	bool _stopRequested = false;
+	bool _autoStart = false;
 
 	QString _etaText;
 	std::deque<std::pair<crl::time, double>> _etaSamples;
