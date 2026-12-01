@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QDir>
 #include <QtCore/QDate>
+#include <QtCore/QDateTime>
 
 namespace Export {
 namespace Output {
@@ -31,11 +32,10 @@ QString NormalizePath(const Settings &settings) {
 	if (list.isEmpty() && !settings.forceSubPath) {
 		return result;
 	}
-	const auto date = QDate::currentDate();
-	const auto base = QString(settings.onlySinglePeer()
-		? "ChatExport_%1"
-		: "DataExport_%1"
-	).arg(date.toString(Qt::ISODate));
+	const auto now = QDateTime::currentDateTime();
+	const auto base = settings.onlySinglePeer()
+		? u"export_%1"_q.arg(now.toString(u"yyyy-MM-dd_HH-mm-ss"_q))
+		: u"DataExport_%1"_q.arg(now.date().toString(Qt::ISODate));
 	const auto add = [&](int i) {
 		return base + (i ? " (" + QString::number(i) + ')' : QString());
 	};
