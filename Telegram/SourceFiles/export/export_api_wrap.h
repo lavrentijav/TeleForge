@@ -10,6 +10,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtproto_concurrent_sender.h"
 #include "data/data_peer_id.h"
 
+#include <map>
+#include <memory>
+#include <utility>
+#include <vector>
+
 namespace Export {
 namespace Data {
 struct File;
@@ -281,7 +286,7 @@ private:
 		Data::Story *story = nullptr);
 	std::shared_ptr<FileProcess> prepareFileProcess(
 		const Data::File &file,
-		const Data::FileOrigin &origin) const;
+		const Data::FileOrigin &origin);
 	bool writePreloadedFile(
 		Data::File &file,
 		const Data::FileOrigin &origin);
@@ -373,6 +378,18 @@ private:
 	std::unique_ptr<ProfileMusicProcess> _profileMusicProcess;
 	std::unique_ptr<OtherDataProcess> _otherDataProcess;
 	std::vector<std::shared_ptr<FileProcess>> _fileProcesses;
+	std::map<std::pair<uint64, uint64>, std::shared_ptr<FileProcess>>
+		_activeFiles;
+
+	// Relative paths already claimed in this export, so concurrent downloads
+	// never write two different files into the same path.
+	base::flat_set<QString> _takenPaths;
+
+	// While a download with attached waiters finishes, its completion callbacks
+	// run one by one. Defer the slice finalization until all of them applied
+	// their relative paths.
+	int _fileFinishDepth = 0;
+	bool _fileFinishPending = false;
 	std::unique_ptr<LeftChannelsProcess> _leftChannelsProcess;
 	std::unique_ptr<DialogsProcess> _dialogsProcess;
 	std::unique_ptr<ChatProcess> _chatProcess;

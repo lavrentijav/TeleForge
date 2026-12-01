@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/bytes.h"
 #include "base/options.h"
 #include "base/random.h"
+#include <QtCore/QFile>
 #include <set>
 #include <deque>
 
@@ -24,6 +25,8 @@ namespace {
 constexpr auto kUserpicsSliceLimit = 100;
 constexpr auto kFileChunkSize = 8 * 128 * 1024;
 constexpr auto kFileRequestsCount = 3;
+// How many media files may download at the same time across all exports.
+constexpr auto kFileProcessesLimit = 8;
 //constexpr auto kFileNextRequestDelay = crl::time(20);
 constexpr auto kChatsSliceLimit = 100;
 constexpr auto kMessagesSliceLimit = 100;
@@ -66,6 +69,12 @@ LocationKey ComputeLocationKey(const Data::FileLocation &value) {
 		Unexpected("File location type in Export::ComputeLocationKey.");
 	});
 	return result;
+}
+
+std::pair<uint64, uint64> ComputeLocationKeyPair(
+		const Data::FileLocation &value) {
+	const auto key = ComputeLocationKey(value);
+	return { key.type, key.id };
 }
 
 Settings::Type SettingsFromDialogsType(Data::DialogInfo::Type type) {
@@ -543,6 +552,14 @@ struct ApiWrap::FileProcess {
 	std::deque<Request> requests;
 	mtpRequestId requestId = 0;
 	bool finished = false;
+
+	// Key of this file in the in-flight registry, so concurrent requests for
+	// the same file attach to one download instead of starting another.
+	std::pair<uint64, uint64> activeKey = {};
+
+	// Extra waiters attached to this download (progress and completion).
+	std::vector<Fn<bool(FileProgress)>> extraProgress;
+	std::vector<FnMut<void(const QString &relativePath)>> extraDone;
 };
 
 struct ApiWrap::FileProgress {
@@ -3002,6 +3019,9 @@ void ApiWrap::loadNextMessageFile() {
 	auto &process = *_chatProcess;
 	auto &list = process.slice->list;
 	while (process.fileIndex < list.size()) {
+		if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+			return;
+		}
 		const auto index = process.fileIndex;
 		auto &message = list[index];
 		if (Data::SkipMessageByDate(message, *_settings)) {
@@ -3030,7 +3050,7 @@ void ApiWrap::loadNextMessageFile() {
 				.type = work.type,
 				.controllingSize = work.controllingSize,
 			};
-			const auto ready = processFileLoad(
+			const auto started = !processFileLoad(
 				*target,
 				origin,
 				[=](FileProgress value) {
@@ -3040,17 +3060,29 @@ void ApiWrap::loadNextMessageFile() {
 					loadMessageFileDone(index, target, path);
 				},
 				policy);
-			if (!ready) {
+			++process.messageFileWorkIndex;
+			if (!started) {
+				Expects(!target->relativePath.isEmpty()
+					|| target->skipReason != Data::File::SkipReason::None);
+			} else if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+				// The download took one of the shared slots; keep the rest
+				// of the work queued until a slot frees up.
 				return;
 			}
-			Expects(!target->relativePath.isEmpty()
-				|| target->skipReason != Data::File::SkipReason::None);
-			++process.messageFileWorkIndex;
 		}
 		process.messageFileWork.clear();
 		process.messageFileWorkIndex = 0;
 		process.messageFileWorkMessageIndex = -1;
 		++process.fileIndex;
+	}
+	if (!_fileProcesses.empty()) {
+		// Wait for the in-flight downloads to finish; each completion
+		// re-enters this scheduler.
+		return;
+	}
+	if (_fileFinishDepth > 0) {
+		_fileFinishPending = true;
+		return;
 	}
 	finishMessagesSlice();
 }
@@ -3099,7 +3131,6 @@ bool ApiWrap::loadMessageFileProgress(int index, FileProgress progress) {
 	Expects(_chatProcess != nullptr);
 	Expects(_chatProcess->slice.has_value());
 	Expects(index >= 0 && index < _chatProcess->slice->list.size());
-	Expects(_chatProcess->fileIndex == index);
 
 	return _chatProcess->fileProgress(DownloadProgress{
 		.randomId = progress.randomId,
@@ -3114,16 +3145,9 @@ void ApiWrap::loadMessageFileDone(
 		Data::File *file,
 		const QString &relativePath) {
 	Expects(_chatProcess != nullptr);
-	Expects(_chatProcess->slice.has_value());
 	Expects(file != nullptr);
-	Expects(index >= 0 && index < _chatProcess->slice->list.size());
-	Expects(_chatProcess->fileIndex == index);
-	Expects(_chatProcess->messageFileWorkMessageIndex == index);
-	Expects(_chatProcess->messageFileWorkIndex >= 0);
-	Expects(_chatProcess->messageFileWorkIndex
-		< _chatProcess->messageFileWork.size());
-	Expects(_chatProcess->messageFileWork[
-		_chatProcess->messageFileWorkIndex].file == file);
+
+	Q_UNUSED(index);
 
 	file->relativePath = relativePath;
 	if (relativePath.isEmpty()) {
@@ -3135,7 +3159,13 @@ void ApiWrap::loadMessageFileDone(
 bool ApiWrap::loadMessageEmojiProgress(FileProgress progress) {
 	Expects(_chatProcess != nullptr);
 
-	return loadMessageFileProgress(_chatProcess->fileIndex, progress);
+	const auto index = _chatProcess->fileIndex;
+	if (!_chatProcess->slice
+		|| index < 0
+		|| index >= _chatProcess->slice->list.size()) {
+		return true;
+	}
+	return loadMessageFileProgress(index, progress);
 }
 
 void ApiWrap::loadMessageEmojiDone(uint64 id, const QString &relativePath) {
@@ -3152,9 +3182,13 @@ void ApiWrap::loadMessageEmojiDone(uint64 id, const QString &relativePath) {
 bool ApiWrap::loadTopicEmojiProgress(FileProgress progress) {
 	Expects(_topicProcess != nullptr);
 
-	return loadTopicMessageFileProgress(
-		_topicProcess->fileIndex,
-		progress);
+	const auto index = _topicProcess->fileIndex;
+	if (!_topicProcess->slice
+		|| index < 0
+		|| index >= _topicProcess->slice->list.size()) {
+		return true;
+	}
+	return loadTopicMessageFileProgress(index, progress);
 }
 
 void ApiWrap::loadCustomEmojiDone(uint64 id, const QString &relativePath) {
@@ -3470,6 +3504,9 @@ void ApiWrap::loadNextTopicMessageFile() {
 	auto &process = *_topicProcess;
 	auto &list = process.slice->list;
 	while (process.fileIndex < list.size()) {
+		if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+			return;
+		}
 		const auto index = process.fileIndex;
 		auto &message = list[index];
 		if (Data::SkipMessageByDate(message, *_settings)) {
@@ -3502,7 +3539,7 @@ void ApiWrap::loadNextTopicMessageFile() {
 				.type = work.type,
 				.controllingSize = work.controllingSize,
 			};
-			const auto ready = processFileLoad(
+			const auto started = !processFileLoad(
 				*target,
 				origin,
 				[=](FileProgress value) {
@@ -3512,17 +3549,25 @@ void ApiWrap::loadNextTopicMessageFile() {
 					loadTopicMessageFileDone(index, target, path);
 				},
 				policy);
-			if (!ready) {
+			++process.messageFileWorkIndex;
+			if (!started) {
+				Expects(!target->relativePath.isEmpty()
+					|| target->skipReason != Data::File::SkipReason::None);
+			} else if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
 				return;
 			}
-			Expects(!target->relativePath.isEmpty()
-				|| target->skipReason != Data::File::SkipReason::None);
-			++process.messageFileWorkIndex;
 		}
 		process.messageFileWork.clear();
 		process.messageFileWorkIndex = 0;
 		process.messageFileWorkMessageIndex = -1;
 		++process.fileIndex;
+	}
+	if (!_fileProcesses.empty()) {
+		return;
+	}
+	if (_fileFinishDepth > 0) {
+		_fileFinishPending = true;
+		return;
 	}
 	finishTopicMessagesSlice();
 }
@@ -3561,7 +3606,6 @@ bool ApiWrap::loadTopicMessageFileProgress(
 	Expects(_topicProcess != nullptr);
 	Expects(_topicProcess->slice.has_value());
 	Expects(index >= 0 && index < _topicProcess->slice->list.size());
-	Expects(_topicProcess->fileIndex == index);
 
 	return _topicProcess->fileProgress(DownloadProgress{
 		.randomId = progress.randomId,
@@ -3576,16 +3620,9 @@ void ApiWrap::loadTopicMessageFileDone(
 		Data::File *file,
 		const QString &relativePath) {
 	Expects(_topicProcess != nullptr);
-	Expects(_topicProcess->slice.has_value());
 	Expects(file != nullptr);
-	Expects(index >= 0 && index < _topicProcess->slice->list.size());
-	Expects(_topicProcess->fileIndex == index);
-	Expects(_topicProcess->messageFileWorkMessageIndex == index);
-	Expects(_topicProcess->messageFileWorkIndex >= 0);
-	Expects(_topicProcess->messageFileWorkIndex
-		< _topicProcess->messageFileWork.size());
-	Expects(_topicProcess->messageFileWork[
-		_topicProcess->messageFileWorkIndex].file == file);
+
+	Q_UNUSED(index);
 
 	file->relativePath = relativePath;
 	if (relativePath.isEmpty()) {
@@ -3715,10 +3752,26 @@ void ApiWrap::loadFile(
 	Expects(file.location.dcId != 0
 		|| file.location.data.type() == mtpc_inputTakeoutFileLocation);
 
+	const auto activeKey = ComputeLocationKeyPair(file.location);
+	if (const auto i = _activeFiles.find(activeKey); i != end(_activeFiles)) {
+		// The same file is already being downloaded; wait for that download
+		// instead of starting a duplicate one.
+		auto &process = i->second;
+		if (progress) {
+			process->extraProgress.push_back(std::move(progress));
+		}
+		if (done) {
+			process->extraDone.push_back(std::move(done));
+		}
+		return;
+	}
+
 	auto process = prepareFileProcess(file, origin);
+	process->activeKey = activeKey;
 	process->progress = std::move(progress);
 	process->done = std::move(done);
 	_fileProcesses.push_back(process);
+	_activeFiles.emplace(activeKey, process);
 
 	if (process->progress) {
 		const auto value = FileProgress{
@@ -3739,13 +3792,31 @@ void ApiWrap::loadFile(
 
 auto ApiWrap::prepareFileProcess(
 	const Data::File &file,
-	const Data::FileOrigin &origin) const
+	const Data::FileOrigin &origin)
 -> std::shared_ptr<FileProcess> {
 	Expects(_settings != nullptr);
 
-	const auto relativePath = Output::File::PrepareRelativePath(
+	auto relativePath = Output::File::PrepareRelativePath(
 		_settings->path,
 		file.suggestedPath);
+	if (_takenPaths.contains(relativePath)) {
+		const auto position = file.suggestedPath.indexOf('.');
+		const auto base = (position >= 0)
+			? file.suggestedPath.mid(0, position)
+			: file.suggestedPath;
+		const auto extension = (position >= 0)
+			? file.suggestedPath.mid(position)
+			: QString();
+		auto attempt = 0;
+		do {
+			relativePath = base
+				+ QString(" (%1)").arg(++attempt)
+				+ extension;
+		} while (_takenPaths.contains(relativePath)
+			|| QFile::exists(_settings->path + relativePath));
+	}
+	_takenPaths.emplace(relativePath);
+
 	auto result = std::make_shared<FileProcess>(
 		_settings->path + relativePath,
 		_stats);
@@ -3797,6 +3868,10 @@ void ApiWrap::filePartFinish(
 	if (!relativePath.isEmpty()) {
 		_fileCache->save(guard->location, relativePath);
 	}
+	if (const auto i = _activeFiles.find(guard->activeKey)
+		; i != end(_activeFiles) && i->second == guard) {
+		_activeFiles.erase(i);
+	}
 
 	const auto i = ranges::find(
 		_fileProcesses,
@@ -3807,8 +3882,30 @@ void ApiWrap::filePartFinish(
 	if (i != end(_fileProcesses)) {
 		_fileProcesses.erase(i);
 	}
+	auto doneList = std::vector<FnMut<void(const QString &relativePath)>>();
 	if (auto done = std::move(guard->done)) {
-		done(relativePath);
+		doneList.push_back(std::move(done));
+	}
+	for (auto &done : guard->extraDone) {
+		if (done) {
+			doneList.push_back(std::move(done));
+		}
+	}
+	guard->extraDone.clear();
+	++_fileFinishDepth;
+	for (auto &done : doneList) {
+		if (done) {
+			done(relativePath);
+		}
+	}
+	--_fileFinishDepth;
+	if (!_fileFinishDepth && _fileFinishPending) {
+		_fileFinishPending = false;
+		if (_chatProcess) {
+			loadNextMessageFile();
+		} else if (_topicProcess) {
+			loadNextTopicMessageFile();
+		}
 	}
 }
 
@@ -3910,12 +4007,18 @@ void ApiWrap::filePartDone(
 			requests.pop_front();
 		}
 
+		const auto value = FileProgress{
+			file.size(),
+			process->size,
+			process->randomId,
+			process->relativePath };
 		if (process->progress) {
-			process->progress(FileProgress{
-				file.size(),
-				process->size,
-				process->randomId,
-				process->relativePath });
+			process->progress(value);
+		}
+		for (auto &progress : process->extraProgress) {
+			if (progress) {
+				progress(value);
+			}
 		}
 
 		if (!requests.empty()
