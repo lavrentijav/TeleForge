@@ -959,6 +959,10 @@ void ControllerObject::setFinishedState() {
 		path,
 		_stats.filesCount(),
 		_stats.bytesCount() });
+	LOG(("Export Info: Finished, %1 files, %2 bytes, %3 deduplicated."
+		).arg(_stats.filesCount()
+		).arg(_stats.bytesCount()
+		).arg(_api.fileDedupSaved()));
 }
 
 Controller::Controller(

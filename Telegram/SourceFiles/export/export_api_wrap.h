@@ -126,6 +126,10 @@ public:
 	void skipFile(uint64 randomId);
 	void cancelExportFast();
 
+	[[nodiscard]] uint64 fileDedupSaved() const {
+		return _dedupFilesSaved;
+	}
+
 	~ApiWrap();
 
 private:
