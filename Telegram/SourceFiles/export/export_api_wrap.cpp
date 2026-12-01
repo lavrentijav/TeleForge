@@ -25,8 +25,10 @@ namespace {
 constexpr auto kUserpicsSliceLimit = 100;
 constexpr auto kFileChunkSize = 8 * 128 * 1024;
 constexpr auto kFileRequestsCount = 3;
-// How many media files may download at the same time across all exports.
-constexpr auto kFileProcessesLimit = 8;
+// Default number of media files downloaded at the same time. Can be raised
+// (up to kFileProcessesMaxLimit) with the TELEFORGE_EXPORT_FILES env var.
+constexpr auto kFileProcessesDefaultLimit = 8;
+constexpr auto kFileProcessesMaxLimit = 32;
 //constexpr auto kFileNextRequestDelay = crl::time(20);
 constexpr auto kChatsSliceLimit = 100;
 constexpr auto kMessagesSliceLimit = 100;
@@ -818,6 +820,22 @@ ApiWrap::ApiWrap(
 	Fn<void(FnMut<void()>)> runner)
 : _mtp(weak, std::move(runner))
 , _fileCache(std::make_unique<LoadedFileCache>(kLocationCacheSize)) {
+	const auto requested = qEnvironmentVariableIntValue(
+		"TELEFORGE_EXPORT_FILES");
+	if (requested > 0) {
+		// An explicit value is used as-is, so benchmarks see a fixed count.
+		_fileProcessesMax = std::clamp(requested, 1, int(kFileProcessesMaxLimit));
+		_fileProcessesAdaptive = false;
+		_fileProcessesLimit = _fileProcessesMax;
+	} else {
+		_fileProcessesMax = int(kFileProcessesDefaultLimit);
+		_fileProcessesAdaptive = true;
+		_fileProcessesLimit = std::min(_fileProcessesMax, 4);
+	}
+	LOG(("Export Info: File downloaders %1 (max %2, adaptive %3)."
+		).arg(_fileProcessesLimit
+		).arg(_fileProcessesMax
+		).arg(_fileProcessesAdaptive ? 1 : 0));
 }
 
 rpl::producer<MTP::Error> ApiWrap::errors() const {
@@ -3019,7 +3037,7 @@ void ApiWrap::loadNextMessageFile() {
 	auto &process = *_chatProcess;
 	auto &list = process.slice->list;
 	while (process.fileIndex < list.size()) {
-		if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+		if (int(_fileProcesses.size()) >= _fileProcessesLimit) {
 			return;
 		}
 		const auto index = process.fileIndex;
@@ -3064,7 +3082,7 @@ void ApiWrap::loadNextMessageFile() {
 			if (!started) {
 				Expects(!target->relativePath.isEmpty()
 					|| target->skipReason != Data::File::SkipReason::None);
-			} else if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+			} else if (int(_fileProcesses.size()) >= _fileProcessesLimit) {
 				// The download took one of the shared slots; keep the rest
 				// of the work queued until a slot frees up.
 				return;
@@ -3504,7 +3522,7 @@ void ApiWrap::loadNextTopicMessageFile() {
 	auto &process = *_topicProcess;
 	auto &list = process.slice->list;
 	while (process.fileIndex < list.size()) {
-		if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+		if (int(_fileProcesses.size()) >= _fileProcessesLimit) {
 			return;
 		}
 		const auto index = process.fileIndex;
@@ -3553,7 +3571,7 @@ void ApiWrap::loadNextTopicMessageFile() {
 			if (!started) {
 				Expects(!target->relativePath.isEmpty()
 					|| target->skipReason != Data::File::SkipReason::None);
-			} else if (int(_fileProcesses.size()) >= kFileProcessesLimit) {
+			} else if (int(_fileProcesses.size()) >= _fileProcessesLimit) {
 				return;
 			}
 		}
@@ -3873,6 +3891,12 @@ void ApiWrap::filePartFinish(
 	if (const auto i = _activeFiles.find(guard->activeKey)
 		; i != end(_activeFiles) && i->second == guard) {
 		_activeFiles.erase(i);
+	}
+	if (_fileProcessesAdaptive
+		&& !relativePath.isEmpty()
+		&& _fileProcessesLimit < _fileProcessesMax) {
+		// Ramp up concurrency on successful downloads.
+		++_fileProcessesLimit;
 	}
 
 	const auto i = ranges::find(

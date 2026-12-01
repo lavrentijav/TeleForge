@@ -391,6 +391,12 @@ private:
 	// their relative paths.
 	int _fileFinishDepth = 0;
 	bool _fileFinishPending = false;
+
+	// Number of concurrent media downloads: adapts from a small warm-up up to
+	// _fileProcessesMax as files complete successfully.
+	int _fileProcessesMax = 8;
+	int _fileProcessesLimit = 1;
+	bool _fileProcessesAdaptive = true;
 	std::unique_ptr<LeftChannelsProcess> _leftChannelsProcess;
 	std::unique_ptr<DialogsProcess> _dialogsProcess;
 	std::unique_ptr<ChatProcess> _chatProcess;
