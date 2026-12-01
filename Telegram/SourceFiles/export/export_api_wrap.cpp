@@ -3711,7 +3711,10 @@ void ApiWrap::loadFilePart() {
 
 	// Keep up to kFileRequestsCount chunk requests in flight, so large files
 	// are downloaded with pipelining instead of one round trip per chunk.
-	while (process.requests.size() < kFileRequestsCount
+	// Files with an unknown size keep one request at a time: their size is
+	// only discovered by a short or empty response.
+	const auto limit = (process.size > 0) ? kFileRequestsCount : 1;
+	while (process.requests.size() < limit
 		&& (process.size <= 0 || process.offset < process.size)) {
 		const auto offset = process.offset;
 		process.requests.push_back({ offset });
