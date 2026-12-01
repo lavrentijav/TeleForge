@@ -538,6 +538,7 @@ struct ApiWrap::FileProcess {
 	struct Request {
 		int64 offset = 0;
 		QByteArray bytes;
+		mtpRequestId requestId = 0;
 	};
 	std::deque<Request> requests;
 	mtpRequestId requestId = 0;
@@ -779,25 +780,7 @@ auto ApiWrap::fileRequest(const Data::FileLocation &location, int64 offset) {
 			MTP_long(offset),
 			MTP_int(kFileChunkSize))
 	)).fail([=](const MTP::Error &result) {
-		_fileProcess->requestId = 0;
-		if (result.type() == u"TAKEOUT_FILE_EMPTY"_q
-			&& _otherDataProcess != nullptr) {
-			filePartDone(
-				0,
-				MTP_upload_file(
-					MTP_storage_filePartial(),
-					MTP_int(0),
-					MTP_bytes()));
-		} else if (result.type() == u"LOCATION_INVALID"_q
-			|| result.type() == u"VERSION_INVALID"_q
-			|| result.type() == u"LOCATION_NOT_AVAILABLE"_q) {
-			filePartUnavailable();
-		} else if (result.code() == 400
-			&& result.type().startsWith(u"FILE_REFERENCE_"_q)) {
-			filePartRefreshReference(offset);
-		} else {
-			error(std::move(result));
-		}
+		filePartFailed(offset, result);
 	}).toDC(MTP::ShiftDcId(location.dcId, MTP::kExportMediaDcShift)));
 }
 
@@ -2002,9 +1985,10 @@ void ApiWrap::skipFile(uint64 randomId) {
 		return;
 	}
 	LOG(("Export Info: File skipped."));
-	Assert(!_fileProcess->requests.empty());
-	Assert(_fileProcess->requestId != 0);
-	_mtp.request(base::take(_fileProcess->requestId)).cancel();
+	if (_fileProcess->requestId) {
+		_mtp.request(base::take(_fileProcess->requestId)).cancel();
+	}
+	filePartCancelPending();
 	base::take(_fileProcess)->done(QString());
 }
 
@@ -3696,7 +3680,7 @@ void ApiWrap::loadFile(
 
 	loadFilePart();
 
-	Ensures(_fileProcess->requestId != 0);
+	Ensures(!_fileProcess->requests.empty());
 }
 
 auto ApiWrap::prepareFileProcess(
@@ -3720,41 +3704,87 @@ auto ApiWrap::prepareFileProcess(
 }
 
 void ApiWrap::loadFilePart() {
-	if (!_fileProcess
-		|| _fileProcess->requestId
-		|| _fileProcess->requests.size() >= kFileRequestsCount
-		|| (_fileProcess->size > 0
-			&& _fileProcess->offset >= _fileProcess->size)) {
+	if (!_fileProcess) {
+		return;
+	}
+	auto &process = *_fileProcess;
+
+	// Keep up to kFileRequestsCount chunk requests in flight, so large files
+	// are downloaded with pipelining instead of one round trip per chunk.
+	while (process.requests.size() < kFileRequestsCount
+		&& (process.size <= 0 || process.offset < process.size)) {
+		const auto offset = process.offset;
+		process.requests.push_back({ offset });
+		process.offset += kFileChunkSize;
+
+		auto &request = process.requests.back();
+		request.requestId = fileRequest(process.location, offset)
+			.done([=](const MTPupload_File &result) {
+				filePartDone(offset, result);
+			}).send();
+	}
+}
+
+void ApiWrap::filePartCancelPending() {
+	if (!_fileProcess) {
+		return;
+	}
+	for (auto &request : _fileProcess->requests) {
+		if (request.requestId) {
+			_mtp.request(base::take(request.requestId)).cancel();
+		}
+	}
+}
+
+void ApiWrap::filePartFailed(int64 offset, const MTP::Error &result) {
+	if (!_fileProcess) {
 		return;
 	}
 
-	const auto offset = _fileProcess->offset;
-	_fileProcess->requests.push_back({ offset });
-	_fileProcess->requestId = fileRequest(
-		_fileProcess->location,
-		_fileProcess->offset
-	).done([=](const MTPupload_File &result) {
-		_fileProcess->requestId = 0;
-		filePartDone(offset, result);
-	}).send();
-	_fileProcess->offset += kFileChunkSize;
+	auto &process = *_fileProcess;
+	const auto i = ranges::find(
+		process.requests,
+		offset,
+		[](const FileProcess::Request &request) { return request.offset; });
+	if (i == end(process.requests)) {
+		// The request was cancelled while already being handled.
+		return;
+	}
+	i->requestId = 0;
 
-	if (_fileProcess->size > 0
-		&& _fileProcess->requests.size() < kFileRequestsCount) {
-		// Only one request at a time supported right now.
-		//const auto runner = _runner;
-		//crl::on_main([=] {
-		//	QTimer::singleShot(kFileNextRequestDelay, [=] {
-		//		runner([=] {
-		//			loadFilePart();
-		//		});
-		//	});
-		//});
+	if (result.type() == u"TAKEOUT_FILE_EMPTY"_q
+		&& _otherDataProcess != nullptr) {
+		filePartDone(
+			0,
+			MTP_upload_file(
+				MTP_storage_filePartial(),
+				MTP_int(0),
+				MTP_bytes()));
+	} else if (result.type() == u"LOCATION_INVALID"_q
+		|| result.type() == u"VERSION_INVALID"_q
+		|| result.type() == u"LOCATION_NOT_AVAILABLE"_q) {
+		filePartUnavailable();
+	} else if (result.code() == 400
+		&& result.type().startsWith(u"FILE_REFERENCE_"_q)) {
+		// The reference is stale for every chunk request, so drop the
+		// whole in-flight pipeline and restart from the first not written
+		// chunk after refreshing the reference.
+		const auto restart = process.requests.empty()
+			? offset
+			: process.requests.front().offset;
+		filePartCancelPending();
+		process.requests.clear();
+		process.offset = restart;
+		filePartRefreshReference(restart);
+	} else {
+		error(result);
 	}
 }
 
 void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
-	Expects(_fileProcess != nullptr);
+	if (!_fileProcess) {
+		return;
+	}
 	Expects(!_fileProcess->requests.empty());
 
 	if (result.type() == mtpc_upload_fileCdnRedirect) {
@@ -3779,8 +3809,12 @@ void ApiWrap::filePartDone(int64 offset, const MTPupload_File &result) {
 			requests,
 			offset,
 			[](const Request &request) { return request.offset; });
-		Assert(i != end(requests));
+		if (i == end(requests)) {
+			// The request was cancelled while already being handled.
+			return;
+		}
 
+		i->requestId = 0;
 		i->bytes = data.vbytes().v;
 
 		auto &file = _fileProcess->file;
@@ -3827,15 +3861,18 @@ void ApiWrap::filePartRetryReference(
 		Data::FileLocation location) {
 	Expects(_fileProcess != nullptr);
 	Expects(_fileProcess->requestId == 0);
+	Expects(_fileProcess->requests.empty());
 
 	_fileProcess->location = std::move(location);
-	_fileProcess->requestId = fileRequest(
+	_fileProcess->requests.push_back({ offset });
+	auto &request = _fileProcess->requests.back();
+	request.requestId = fileRequest(
 		_fileProcess->location,
 		offset
 	).done([=](const MTPupload_File &result) {
-		_fileProcess->requestId = 0;
 		filePartDone(offset, result);
 	}).send();
+	_fileProcess->offset = offset + kFileChunkSize;
 }
 
 void ApiWrap::filePartRefreshReference(int64 offset) {
@@ -4101,10 +4138,10 @@ void ApiWrap::filePartExtractReference(
 
 void ApiWrap::filePartUnavailable() {
 	Expects(_fileProcess != nullptr);
-	Expects(!_fileProcess->requests.empty());
 
 	LOG(("Export Error: File unavailable."));
 
+	filePartCancelPending();
 	base::take(_fileProcess)->done(QString());
 }
 

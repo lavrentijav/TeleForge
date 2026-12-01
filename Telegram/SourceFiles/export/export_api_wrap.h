@@ -292,6 +292,8 @@ private:
 		FnMut<void(QString)> done);
 	void loadFilePart();
 	void filePartDone(int64 offset, const MTPupload_File &result);
+	void filePartFailed(int64 offset, const MTP::Error &error);
+	void filePartCancelPending();
 	void filePartUnavailable();
 	[[nodiscard]] QString filePartMediaFolder() const;
 	void filePartRetryReference(
