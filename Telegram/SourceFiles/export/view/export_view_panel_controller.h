@@ -12,6 +12,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/unique_qptr.h"
 #include "base/timer.h"
 
+#include <deque>
+#include <utility>
+
 namespace Ui {
 class SeparatePanel;
 class BoxContent;
@@ -87,9 +90,9 @@ private:
 	rpl::event_stream<rpl::producer<>> _panelCloseEvents;
 	bool _stopRequested = false;
 
-	crl::time _etaStarted = 0;
-	int _etaLastLeft = 0;
 	QString _etaText;
+	std::deque<std::pair<crl::time, double>> _etaSamples;
+	int _etaSeconds = 0;
 	rpl::lifetime _lifetime;
 
 };

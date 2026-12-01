@@ -31,12 +31,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <utility>
 
 namespace Export {
 namespace View {
 namespace {
 
 constexpr auto kSaveSettingsTimeout = crl::time(1000);
+
+// How far back the estimated time left looks to estimate the current speed.
+constexpr auto kEtaWindow = crl::time(8000);
+constexpr auto kEtaMinSpan = crl::time(2000);
 
 // Estimates the remaining export time from the overall progress speed.
 [[nodiscard]] float64 ExportProgress(const ProcessingState &state) {
@@ -72,37 +78,42 @@ constexpr auto kSaveSettingsTimeout = crl::time(1000);
 }
 
 [[nodiscard]] QString EstimateTimeLeft(
-		crl::time &started,
-		int &lastLeft,
+		std::deque<std::pair<crl::time, double>> &samples,
+		int &smoothedSeconds,
 		const ProcessingState &state) {
-	const auto now = crl::now();
 	const auto progress = ExportProgress(state);
-	if (progress <= 0.005) {
-		started = 0;
-		lastLeft = 0;
+	if (progress <= 0.005 || progress >= 0.999) {
+		samples.clear();
+		smoothedSeconds = 0;
 		return QString();
 	}
-	if (!started) {
-		started = now;
+	const auto now = crl::now();
+	samples.emplace_back(now, progress);
+	while (samples.size() > 2 && now - samples.front().first > kEtaWindow) {
+		samples.pop_front();
+	}
+	const auto span = now - samples.front().first;
+	const auto advanced = progress - samples.front().second;
+	if (span < kEtaMinSpan) {
+		return smoothedSeconds ? FormatTimeLeft(smoothedSeconds) : QString();
+	}
+	if (advanced <= 0.) {
+		// No progress in the whole window, so the current speed is zero and
+		// the remaining time is unknown.
 		return QString();
 	}
-	const auto elapsed = now - started;
-	if (elapsed < 3000 || progress >= 0.999) {
-		return QString();
-	}
-	const auto rate = progress / double(elapsed);
+	const auto rate = advanced / double(span);
 	if (rate <= 0.) {
 		return QString();
 	}
-	auto left = int(std::llround((1. - progress) / rate / 1000.));
-	if (left < 5) {
+	const auto seconds = int(std::llround((1. - progress) / rate / 1000.));
+	if (seconds < 5) {
 		return QString();
 	}
-	if (lastLeft > 0) {
-		left = (lastLeft * 3 + left) / 4;
-	}
-	lastLeft = left;
-	return FormatTimeLeft(left);
+	smoothedSeconds = smoothedSeconds
+		? int(std::llround(smoothedSeconds * 0.6 + seconds * 0.4))
+		: seconds;
+	return FormatTimeLeft(smoothedSeconds);
 }
 
 class SuggestBox : public Ui::BoxContent {
@@ -382,8 +393,8 @@ void PanelController::showProgress() {
 	_settings->availableAt = 0;
 	ClearSuggestStart(_session);
 
-	_etaStarted = 0;
-	_etaLastLeft = 0;
+	_etaSamples.clear();
+	_etaSeconds = 0;
 	_etaText.clear();
 
 	_panel->setTitle(tr::lng_export_progress_title());
@@ -485,10 +496,7 @@ void PanelController::updateState(State &&state) {
 	}
 	_state = std::move(state);
 	if (const auto process = std::get_if<ProcessingState>(&_state)) {
-		const auto left = EstimateTimeLeft(
-			_etaStarted,
-			_etaLastLeft,
-			*process);
+		const auto left = EstimateTimeLeft(_etaSamples, _etaSeconds, *process);
 		_etaText = left.isEmpty()
 			? QString()
 			: tr::lng_auction_join_time_left(
@@ -496,8 +504,8 @@ void PanelController::updateState(State &&state) {
 				lt_time,
 				left);
 	} else {
-		_etaStarted = 0;
-		_etaLastLeft = 0;
+		_etaSamples.clear();
+		_etaSeconds = 0;
 		_etaText.clear();
 	}
 	if (const auto apiError = std::get_if<ApiErrorState>(&_state)) {
