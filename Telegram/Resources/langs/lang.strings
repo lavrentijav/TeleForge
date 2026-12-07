@@ -6703,6 +6703,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 "lng_group_call_recording_start_checkbox" = "Also record video";
 "lng_group_call_recording_start_audio_subtitle" = "This chat will be recorded into an audio file";
 "lng_group_call_recording_start_video_subtitle" = "Choose video orientation";
+"tf_LocalRecordingStart" = "Record locally";
+"tf_LocalRecordingStop" = "Stop local recording";
+"tf_LocalRecordingStarted" = "Local recording started.";
+"tf_LocalRecordingSaved" = "Local recording saved.";
+"tf_LocalRecordingSavedTo" = "Recording saved to {path}";
+"tf_LocalRecordingFailed" = "Could not start local recording.";
 "lng_group_call_is_recorded" = "The audio stream is being recorded.";
 "lng_group_call_is_recorded_video" = "The video stream is being recorded.";
 "lng_group_call_is_recorded_channel" = "Live stream is being recorded.";

@@ -23,6 +23,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/ripple_animation.h"
 #include "ui/layers/generic_box.h"
 #include "ui/painter.h"
+#include "ui/toast/toast.h"
 #include "lang/lang_keys.h"
 #include "base/unixtime.h"
 #include "base/timer_rpl.h"
@@ -510,6 +511,7 @@ void FillMenu(
 	const auto addEditRecording = !conference
 		&& call->canManage()
 		&& !real->scheduleDate();
+	const auto addLocalRecording = !real->scheduleDate();
 	if (addEditJoinAs) {
 		menu->addAction(MakeJoinAsAction(
 			menu->menu(),
@@ -537,6 +539,32 @@ void FillMenu(
 					done));
 			}
 		});
+	}
+	if (addLocalRecording) {
+		const auto handler = [=] {
+			const auto strong = weak.get();
+			if (!strong) {
+				return;
+			}
+			if (strong->localRecordingActive()) {
+				const auto path = strong->stopLocalRecording();
+				Ui::Toast::Show(path
+					? tr::tf_LocalRecordingSavedTo(
+						tr::now,
+						lt_path,
+						*path)
+					: tr::tf_LocalRecordingFailed(tr::now));
+			} else if (strong->startLocalRecording()) {
+				Ui::Toast::Show(tr::tf_LocalRecordingStarted(tr::now));
+			} else {
+				Ui::Toast::Show(tr::tf_LocalRecordingFailed(tr::now));
+			}
+		};
+		menu->addAction(
+			call->localRecordingActive()
+				? tr::tf_LocalRecordingStop(tr::now)
+				: tr::tf_LocalRecordingStart(tr::now),
+			handler);
 	}
 	if (addEditRecording) {
 		const auto handler = [=] {

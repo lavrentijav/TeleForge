@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtproto_auth_key.h"
 #include "webrtc/webrtc_device_common.h"
 #include "webrtc/webrtc_device_resolver.h"
+#include "webrtc/webrtc_video_track.h"
+#include "tfc/features/recording/tf_call_recording.h"
 
 class History;
 
@@ -33,8 +35,6 @@ class GlobalShortcutValue;
 
 namespace Webrtc {
 class MediaDevices;
-class VideoTrack;
-enum class VideoState;
 } // namespace Webrtc
 
 namespace Data {
@@ -297,6 +297,10 @@ public:
 		const QString &title,
 		bool video,
 		bool videoPortrait);
+	[[nodiscard]] bool localRecordingActive() const;
+	[[nodiscard]] rpl::producer<bool> localRecordingActiveValue() const;
+	[[nodiscard]] bool startLocalRecording();
+	[[nodiscard]] std::optional<QString> stopLocalRecording();
 	void playSoundRecordingStarted() const;
 	[[nodiscard]] bool recordingStoppedByMe() const {
 		return _recordingStoppedByMe;
@@ -658,6 +662,7 @@ private:
 	void setCameraEndpoint(std::string endpoint);
 	void addVideoOutput(const std::string &endpoint, SinkPointer sink);
 	void setVideoEndpointLarge(VideoEndpoint endpoint);
+	void updateLocalRecordingVideo();
 
 	void markEndpointActive(
 		VideoEndpoint endpoint,
@@ -697,6 +702,13 @@ private:
 	const std::unique_ptr<Group::Messages> _messages;
 	bool _recordingStoppedByMe = false;
 	bool _requestedVideoChannelsUpdateScheduled = false;
+	std::shared_ptr<TfFeatures::Recording::LocalRecordingSlot>
+		_localRecordingSlot = std::make_shared<
+			TfFeatures::Recording::LocalRecordingSlot>();
+	std::shared_ptr<Webrtc::SinkInterface> _localRecordingSink;
+	std::string _localRecordingEndpointId;
+	rpl::variable<bool> _localRecordingActive = false;
+	QString _localRecordingPath;
 
 	MTP::DcId _broadcastDcId = 0;
 	base::flat_map<not_null<LoadPartTask*>, LoadingPart> _broadcastParts;

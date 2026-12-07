@@ -34,6 +34,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "base/global_shortcuts.h"
 #include "base/random.h"
+#include "base/base_file_utilities.h"
+#include "core/file_utilities.h"
 #include "tde2e/tde2e_api.h"
 #include "tde2e/tde2e_integration.h"
 #include "webrtc/webrtc_video_track.h"
@@ -43,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <tgcalls/group/GroupInstanceCustomImpl.h>
 #include <tgcalls/VideoCaptureInterface.h>
 #include <tgcalls/StaticThreads.h>
+#include <QtCore/QDateTime>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonArray>
@@ -744,6 +747,7 @@ void GroupCall::processConferenceStart(StartConferenceInfo conference) {
 }
 
 GroupCall::~GroupCall() {
+	(void)stopLocalRecording();
 	_e2e = nullptr;
 	destroyScreencast();
 	destroyController();
@@ -1509,6 +1513,7 @@ void GroupCall::markEndpointActive(
 		_activeVideoTracks.erase(i);
 	}
 	updateRequestedVideoChannelsDelayed();
+	updateLocalRecordingVideo();
 	_videoStreamActiveUpdates.fire({ endpoint, active });
 	if (active) {
 		markTrackShown(endpoint, shown);
@@ -2209,6 +2214,8 @@ void GroupCall::rejoinAs(Group::JoinInfo info) {
 
 void GroupCall::finish(FinishType type) {
 	Expects(type != FinishType::None);
+
+	(void)stopLocalRecording();
 
 	const auto finalState = (type == FinishType::Ended)
 		? State::Ended
@@ -2959,6 +2966,91 @@ void GroupCall::changeTitle(const QString &title) {
 	}).send();
 }
 
+bool GroupCall::localRecordingActive() const {
+	return _localRecordingActive.current();
+}
+
+rpl::producer<bool> GroupCall::localRecordingActiveValue() const {
+	return _localRecordingActive.value();
+}
+
+bool GroupCall::startLocalRecording() {
+	if (_localRecordingActive.current()) {
+		return true;
+	}
+	const auto sanitized = base::FileNameFromUserString(
+		_peer->name().simplified());
+	auto name = sanitized.isEmpty() ? u"call"_q : sanitized;
+	if (name.size() > 48) {
+		name = name.mid(0, 48).trimmed();
+	}
+	const auto path = File::DefaultDownloadPath(&_peer->session())
+		+ u"TeleForge %1 %2.mp4"_q.arg(
+			name,
+			QDateTime::currentDateTime().toString(
+				u"yyyy-MM-dd HH-mm-ss"_q));
+	auto recorder = std::make_shared<
+		TfFeatures::Recording::GroupCallRecorder>(path);
+	if (!recorder->start()) {
+		return false;
+	}
+	_localRecordingSlot->set(std::move(recorder));
+	_localRecordingPath = path;
+	_localRecordingActive = true;
+	updateLocalRecordingVideo();
+	return true;
+}
+
+std::optional<QString> GroupCall::stopLocalRecording() {
+	if (!_localRecordingActive.current()) {
+		return std::nullopt;
+	}
+	_localRecordingActive = false;
+	_localRecordingSink = nullptr;
+	_localRecordingEndpointId.clear();
+	const auto path = base::take(_localRecordingPath);
+	if (const auto recorder = _localRecordingSlot->take()) {
+		if (!recorder->stop()) {
+			return std::nullopt;
+		}
+	}
+	return path;
+}
+
+void GroupCall::updateLocalRecordingVideo() {
+	if (!_localRecordingActive.current()) {
+		return;
+	}
+	auto endpoint = VideoEndpoint();
+	const auto large = _videoEndpointLarge.current();
+	if (large && _activeVideoTracks.find(large) != end(_activeVideoTracks)) {
+		endpoint = large;
+	}
+	if (!endpoint) {
+		for (const auto &entry : _activeVideoTracks) {
+			if (entry.first.type == VideoEndpointType::Screen) {
+				endpoint = entry.first;
+				break;
+			}
+		}
+	}
+	if (!endpoint && !_activeVideoTracks.empty()) {
+		endpoint = _activeVideoTracks.begin()->first;
+	}
+	const auto id = endpoint ? endpoint.id : std::string();
+	if (id == _localRecordingEndpointId) {
+		return;
+	}
+	_localRecordingSink = nullptr;
+	_localRecordingEndpointId = id;
+	if (id.empty()) {
+		return;
+	}
+	_localRecordingSink = TfFeatures::Recording::MakeVideoSink(
+		_localRecordingSlot);
+	addVideoOutput(id, { _localRecordingSink });
+}
+
 void GroupCall::toggleRecording(
 		bool enabled,
 		const QString &title,
@@ -3057,6 +3149,10 @@ bool GroupCall::tryCreateController() {
 				*myLevel = updates.front().value;
 			}
 			crl::on_main(weak, [=] { audioLevelsUpdated(data); });
+		},
+		.onMixedAudioFrame = [slot = _localRecordingSlot](
+				const tgcalls::AudioFrame &frame) {
+			slot->pushAudio(frame);
 		},
 		.initialInputDeviceId = captureDeviceIdInitial.value.toStdString(),
 		.initialOutputDeviceId = playbackDeviceIdInitial.value.toStdString(),
@@ -3979,6 +4075,7 @@ void GroupCall::setVideoEndpointLarge(VideoEndpoint endpoint) {
 		_videoEndpointPinned = false;
 	}
 	_videoEndpointLarge = endpoint;
+	updateLocalRecordingVideo();
 }
 
 void GroupCall::requestVideoQuality(

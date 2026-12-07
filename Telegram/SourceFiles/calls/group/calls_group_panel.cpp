@@ -67,6 +67,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "webrtc/webrtc_video_track.h"
 #include "webrtc/webrtc_audio_input_tester.h"
 #include "webrtc/webrtc_create_adm.h"
+
+#include <rpl/type_erased.h>
 #include "window/window_unlock_passcode_box.h"
 #include "styles/style_calls.h"
 #include "styles/style_chat_helpers.h"
@@ -2893,19 +2895,27 @@ void Panel::updateMembersGeometry() {
 }
 
 rpl::producer<QString> Panel::titleText() {
+	auto title = rpl::producer<QString>();
 	if (_call->conference()) {
-		return tr::lng_confcall_join_title();
+		title = tr::lng_confcall_join_title();
+	} else {
+		title = rpl::combine(
+			Info::Profile::NameValue(_peer),
+			rpl::single(
+				QString()
+			) | rpl::then(_call->real(
+			) | rpl::map([=](not_null<Data::GroupCall*> real) {
+			return real->titleValue();
+		}) | rpl::flatten_latest())
+		) | rpl::map([=](const QString &name, const QString &title) {
+			return title.isEmpty() ? name : title;
+		}) | rpl::type_erased;
 	}
 	return rpl::combine(
-		Info::Profile::NameValue(_peer),
-		rpl::single(
-			QString()
-		) | rpl::then(_call->real(
-		) | rpl::map([=](not_null<Data::GroupCall*> real) {
-		return real->titleValue();
-	}) | rpl::flatten_latest())
-	) | rpl::map([=](const QString &name, const QString &title) {
-		return title.isEmpty() ? name : title;
+		std::move(title),
+		_call->localRecordingActiveValue()
+	) | rpl::map([](const QString &text, bool recording) {
+		return recording ? (text + u" \u00b7 REC"_q) : text;
 	});
 }
 

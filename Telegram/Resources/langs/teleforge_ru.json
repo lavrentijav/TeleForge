@@ -1,4 +1,10 @@
 {
+  "LocalRecordingStart": "Записать локально",
+  "LocalRecordingStop": "Остановить локальную запись",
+  "LocalRecordingStarted": "Локальная запись начата.",
+  "LocalRecordingSaved": "Локальная запись сохранена.",
+  "LocalRecordingSavedTo": "Запись сохранена в {path}",
+  "LocalRecordingFailed": "Не удалось начать локальную запись.",
   "AyuPreferences": "Настройки TeleForge",
   "DocsText": "Документация",
   "CategoryGeneral": "Основные",

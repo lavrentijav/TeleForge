@@ -94,6 +94,7 @@ PRIVATE
     tdesktop::td_ui
     tdesktop::td_webauthn
     desktop-app::lib_webrtc
+    desktop-app::external_webrtc
     desktop-app::lib_base
     desktop-app::lib_crl
     desktop-app::lib_ui
@@ -278,6 +279,8 @@ set(teleforge_extension_files
         tfc/features/forward/tf_forward.h
         tfc/features/forward/tf_forward_sync.cpp
         tfc/features/forward/tf_forward_sync.h
+        tfc/features/recording/tf_call_recording.cpp
+        tfc/features/recording/tf_call_recording.h
         tfc/features/translator/tf_translator.cpp
         tfc/features/translator/tf_translator.h
         tfc/features/translator/tf_translate_actions.cpp
