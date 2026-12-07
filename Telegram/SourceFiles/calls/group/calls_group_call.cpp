@@ -46,6 +46,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <tgcalls/VideoCaptureInterface.h>
 #include <tgcalls/StaticThreads.h>
 #include <QtCore/QDateTime>
+#include <QtCore/QFile>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonArray>
@@ -2984,11 +2985,15 @@ bool GroupCall::startLocalRecording() {
 	if (name.size() > 48) {
 		name = name.mid(0, 48).trimmed();
 	}
-	const auto path = File::DefaultDownloadPath(&_peer->session())
-		+ u"TeleForge %1 %2.mp4"_q.arg(
+	const auto base = File::DefaultDownloadPath(&_peer->session())
+		+ u"TeleForge %1 %2"_q.arg(
 			name,
 			QDateTime::currentDateTime().toString(
 				u"yyyy-MM-dd HH-mm-ss"_q));
+	auto path = base + u".mp4"_q;
+	for (auto index = 1; QFile::exists(path); ++index) {
+		path = base + u" (%1).mp4"_q.arg(index);
+	}
 	auto recorder = std::make_shared<
 		TfFeatures::Recording::GroupCallRecorder>(path);
 	if (!recorder->start()) {
