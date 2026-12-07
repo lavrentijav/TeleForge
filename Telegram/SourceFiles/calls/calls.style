@@ -1363,6 +1363,24 @@ groupCallTitleMenu: IconButton(groupCallTitleButton) {
 		{ "calls/navbar_more", groupCallMembersFg },
 	};
 }
+groupCallTitleRecordIcon: icon {
+	{ "calls/call_record_active", groupCallMemberNotJoinedStatus },
+};
+groupCallTitleRecordIconOver: icon {
+	{ windowTitleButtonSize, groupCallMembersBgOver },
+	{ "calls/call_record_active", groupCallMembersFg },
+};
+groupCallTitleRecordActiveIcon: icon {
+	{ "calls/call_record_active", groupCallMemberMutedIcon },
+};
+groupCallTitleRecord: IconButton(groupCallTitleButton) {
+	icon: groupCallTitleRecordIcon;
+	iconOver: groupCallTitleRecordIconOver;
+}
+groupCallRecordOnTop: IconButton(groupCallPinOnTop) {
+	icon: groupCallTitleRecordIcon;
+	iconOver: groupCallTitleRecordIconOver;
+}
 groupCallMenuOnTop: IconButton(groupCallPinOnTop) {
 	icon: icon{{ "calls/navbar_more", groupCallMemberNotJoinedStatus }};
 	iconOver: icon{{ "calls/navbar_more", groupCallMembersFg }};

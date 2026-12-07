@@ -168,6 +168,8 @@ private:
 	void createPinOnTop();
 	void createTitleMenu();
 	void createTitleColumn();
+	void createLocalRecordButton();
+	void toggleLocalRecording();
 	void toggleMembersColumn();
 	[[nodiscard]] int membersColumnReserve() const;
 	[[nodiscard]] std::vector<not_null<Ui::IconButton*>> titleButtons() const;
@@ -230,6 +232,7 @@ private:
 	object_ptr<Ui::FlatLabel> _viewers = { nullptr };
 	object_ptr<Ui::FlatLabel> _subtitle = { nullptr };
 	object_ptr<Ui::AbstractButton> _recordingMark = { nullptr };
+	object_ptr<Ui::IconButton> _localRecord = { nullptr };
 	object_ptr<Ui::IconButton> _menuToggle = { nullptr };
 	object_ptr<Ui::IconButton> _pinOnTop = { nullptr };
 	object_ptr<Ui::IconButton> _titleColumn = { nullptr };

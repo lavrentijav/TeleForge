@@ -598,6 +598,7 @@ void Panel::initControls() {
 	initShareAction();
 	createMessageButton();
 	refreshLeftButton();
+	createLocalRecordButton();
 	refreshVideoButtons();
 
 	rpl::combine(
@@ -640,6 +641,7 @@ void Panel::initControls() {
 			refreshVideoButtons();
 			updateButtonsStyles();
 			setupMembers();
+			createLocalRecordButton();
 		}, _callLifetime);
 	}
 
@@ -1209,6 +1211,9 @@ void Panel::raiseControls() {
 	if (_recordingMark) {
 		_recordingMark->raise();
 	}
+	if (_localRecord) {
+		_localRecord->raise();
+	}
 	if (_pinOnTop) {
 		_pinOnTop->raise();
 	}
@@ -1445,6 +1450,7 @@ std::vector<not_null<Ui::IconButton*>> Panel::titleButtons() const {
 	// Ordered from the system buttons outward; the placement walk relies on it.
 	const auto buttons = {
 		_pinOnTop.data(),
+		_localRecord.data(),
 		_titleColumn.data(),
 		_titleMenu.data()
 	};
@@ -1458,6 +1464,42 @@ std::vector<not_null<Ui::IconButton*>> Panel::titleButtons() const {
 
 QRect Panel::titleButtonRect(not_null<Ui::IconButton*> button) const {
 	return QRect(button->mapTo(widget().get(), QPoint()), button->size());
+}
+
+void Panel::createLocalRecordButton() {
+	if (_localRecord || _call->rtmp() || _call->scheduleDate()) {
+		return;
+	}
+	const auto wrap = _window->controlsWrap();
+	_localRecord.create(
+		wrap ? wrap : widget().get(),
+		wrap ? st::groupCallTitleRecord : st::groupCallRecordOnTop);
+	_localRecord->show();
+	_localRecord->setClickedCallback([=] { toggleLocalRecording(); });
+	_call->localRecordingActiveValue(
+	) | rpl::on_next([=](bool active) {
+		_localRecord->setIconOverride(
+			active ? &st::groupCallTitleRecordActiveIcon : nullptr,
+			active ? &st::groupCallTitleRecordActiveIcon : nullptr);
+		_localRecord->setAccessibleName((active
+			? tr::tf_LocalRecordingStop
+			: tr::tf_LocalRecordingStart)(tr::now));
+	}, _localRecord->lifetime());
+	updateControlsGeometry();
+	raiseControls();
+}
+
+void Panel::toggleLocalRecording() {
+	if (_call->localRecordingActive()) {
+		const auto path = _call->stopLocalRecording();
+		Ui::Toast::Show(path
+			? tr::tf_LocalRecordingSavedTo(tr::now, lt_path, *path)
+			: tr::tf_LocalRecordingFailed(tr::now));
+	} else if (_call->startLocalRecording()) {
+		Ui::Toast::Show(tr::tf_LocalRecordingStarted(tr::now));
+	} else {
+		Ui::Toast::Show(tr::tf_LocalRecordingFailed(tr::now));
+	}
 }
 
 void Panel::createPinOnTop() {
