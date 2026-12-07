@@ -3049,6 +3049,7 @@ void GroupCall::updateLocalRecordingVideo() {
 	_localRecordingSink = TfFeatures::Recording::MakeVideoSink(
 		_localRecordingSlot);
 	addVideoOutput(id, { _localRecordingSink });
+	requestVideoQuality(endpoint, Group::VideoQuality::Full);
 }
 
 void GroupCall::toggleRecording(
