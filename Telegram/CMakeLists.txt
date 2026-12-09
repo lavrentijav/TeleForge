@@ -94,7 +94,6 @@ PRIVATE
     tdesktop::td_ui
     tdesktop::td_webauthn
     desktop-app::lib_webrtc
-    desktop-app::external_webrtc
     desktop-app::lib_base
     desktop-app::lib_crl
     desktop-app::lib_ui
@@ -467,6 +466,31 @@ set(teleforge_extension_files
         info/profile/info_profile_music_button.cpp
         info/profile/info_profile_music_button.h
 )
+
+# The local recording module talks to WebRTC frame types directly. Add the
+# WebRTC include directories only to that source so changing this dependency
+# does not invalidate the compile command of the whole Telegram target.
+set(teleforge_webrtc_include_dirs "")
+get_target_property(
+    teleforge_external_webrtc_includes
+    desktop-app::external_webrtc
+    INTERFACE_INCLUDE_DIRECTORIES)
+if (teleforge_external_webrtc_includes)
+    list(APPEND teleforge_webrtc_include_dirs ${teleforge_external_webrtc_includes})
+endif()
+find_path(
+    teleforge_tg_owt_include_dir
+    api/video/video_frame.h
+    PATH_SUFFIXES tg_owt)
+if (teleforge_tg_owt_include_dir)
+    list(APPEND teleforge_webrtc_include_dirs ${teleforge_tg_owt_include_dir})
+endif()
+if (teleforge_webrtc_include_dirs)
+    list(REMOVE_DUPLICATES teleforge_webrtc_include_dirs)
+    set_source_files_properties(
+        "${src_loc}/tfc/features/recording/tf_call_recording.cpp"
+        PROPERTIES INCLUDE_DIRECTORIES "${teleforge_webrtc_include_dirs}")
+endif()
 
 if (NOT DESKTOP_APP_DISABLE_SWIFT6)
     telegram_add_apple_swift_runtime(Telegram)
@@ -2974,6 +2998,20 @@ elseif (LINUX)
         target_link_libraries(Telegram PRIVATE Python3::Python)
     endif()
     target_link_options(Telegram PRIVATE $<$<CONFIG:Release>:-s>)
+
+    # The cloud sync watcher uses libpq directly on Linux.
+    find_package(PostgreSQL REQUIRED)
+    set_source_files_properties(
+        "${src_loc}/tfc/features/sync/teleforge_sync_pg.cpp"
+        "${src_loc}/tfc/features/sync/teleforge_archive_pg.cpp"
+        "${src_loc}/tfc/features/sync/teleforge_sync_watch.cpp"
+        PROPERTIES INCLUDE_DIRECTORIES "${PostgreSQL_INCLUDE_DIRS}")
+    set_source_files_properties(
+        "${src_loc}/tfc/features/sync/teleforge_sync_pg.cpp"
+        "${src_loc}/tfc/features/sync/teleforge_archive_pg.cpp"
+        "${src_loc}/tfc/ui/settings/settings_teleforge_sync.cpp"
+        PROPERTIES COMPILE_DEFINITIONS TELEFORGE_WITH_POSTGRES=1)
+    target_link_libraries(Telegram PRIVATE PostgreSQL::PostgreSQL)
 
     include(${cmake_helpers_loc}/external/glib/generate_dbus.cmake)
     generate_dbus(Telegram org.freedesktop.portal. XdpBackground ${third_party_loc}/xdg-desktop-portal/data/org.freedesktop.portal.Background.xml)

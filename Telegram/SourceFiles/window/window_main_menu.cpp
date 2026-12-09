@@ -19,6 +19,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/calls_box_controller.h"
 #include "calls/calls_instance.h"
 #include "core/application.h"
+#include "export/export_manager.h"
+
+#include <QtCore/QCoreApplication>
 #include "core/click_handler_types.h"
 #include "data/data_changes.h"
 #include "data/data_document_media.h"
@@ -869,6 +872,12 @@ void MainMenu::setupMenu() {
 			_controller->session().supportTemplates().reload();
 		});
 	}
+	addAction(
+		rpl::single(QCoreApplication::translate("Export", "Export chats")),
+		{ &st::menuIconArchiveOpen }
+	)->setClickedCallback([=] {
+		Core::App().exportManager().showPanel(&controller->session());
+	});
 	addAction(
 		tr::lng_menu_settings(),
 		{ &st::menuIconSettings }

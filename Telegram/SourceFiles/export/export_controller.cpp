@@ -17,8 +17,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_folder_archive.h"
 
 #include <QtCore/QJsonObject>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QSaveFile>
 
 #include "tfc/data/tf_database.h"
+#include "tfc/features/teleforge/teleforge_storage.h"
 
 #include "base/unixtime.h"
 
@@ -39,6 +42,36 @@ Settings NormalizeSettings(const Settings &settings) {
 	auto result = base::duplicate(settings);
 	result.types = result.fullChats = Settings::Type::AnyChatsMask;
 	return result;
+}
+
+std::string ActiveExportSnapshot(const Settings &settings, QJsonObject progress = {}) {
+	auto peer = QJsonObject();
+	peer["type"] = int(settings.singlePeer.type());
+	settings.singlePeer.match([&](const MTPDinputPeerUser &data) {
+		peer["id"] = QString::number(data.vuser_id().v);
+		peer["access_hash"] = QString::number(data.vaccess_hash().v);
+	}, [&](const MTPDinputPeerChat &data) {
+		peer["id"] = QString::number(data.vchat_id().v);
+	}, [&](const MTPDinputPeerChannel &data) {
+		peer["id"] = QString::number(data.vchannel_id().v);
+		peer["access_hash"] = QString::number(data.vaccess_hash().v);
+	}, [](const auto &) {});
+	return QJsonDocument(QJsonObject{
+		{ "version", 1 },
+		{ "progress", progress },
+		{ "peer", peer },
+		{ "from", settings.singlePeerFrom },
+		{ "till", settings.singlePeerTill },
+		{ "topic_id", settings.singleTopicRootId },
+		{ "topic_title", settings.singleTopicTitle },
+		{ "format", int(settings.format) },
+		{ "types", int(settings.types) },
+		{ "full_chats", int(settings.fullChats) },
+		{ "media_types", int(settings.media.types) },
+		{ "media_size_limit", qint64(settings.media.sizeLimit) },
+		{ "include_deleted", settings.includeDeleted },
+		{ "zip", settings.packageAsZip },
+	}).toJson(QJsonDocument::Compact).toStdString();
 }
 
 } // namespace
@@ -103,6 +136,7 @@ private:
 	bool prepareDeleted(const Data::DialogInfo &info, int32 topicId = 0);
 	bool writeMessages(Data::MessagesSlice &&slice);
 	bool flushDeleted();
+	void persistMessageProgress() const;
 	void exportNextDialog();
 	void exportTopic();
 
@@ -137,6 +171,7 @@ private:
 	int _dialogIndex = -1;
 
 	int _messagesWritten = 0;
+	int _messagesReceived = 0;
 	int _messagesCount = 0;
 
 	int _userpicsWritten = 0;
@@ -318,9 +353,18 @@ void ControllerObject::startExport(
 	_environment = environment;
 	_settings.singleTopicRootId = _topicRootId;
 	_settings.singleTopicPeerId = _topicPeerId;
+	_settings.singleTopicTitle = _topicTitle;
 
 	_settings.forceSubPath |= _settings.packageAsZip;
-	_settings.path = Output::NormalizePath(_settings);
+	if (!_settings.resumeAfterMessageId) {
+		_settings.path = Output::NormalizePath(_settings);
+	}
+	if (_environment.archiveAccountId && !TeleForge::Storage::saveActiveExport(
+			_environment.archiveAccountId,
+			_settings.path.toUtf8().toStdString(),
+			ActiveExportSnapshot(_settings))) {
+		LOG(("Export Info: Could not journal the active export."));
+	}
 	_writer = Output::CreateWriter(_settings.format);
 	fillExportSteps();
 	exportNext();
@@ -653,6 +697,29 @@ bool ControllerObject::prepareDeleted(const Data::DialogInfo &info, int32 topicI
 	return true;
 }
 
+void ControllerObject::persistMessageProgress() const {
+	if (_settings.format != Output::Format::Json) {
+		return;
+	}
+	const auto progress = QJsonObject{
+		{ "messages_received", _messagesReceived },
+		{ "messages_written", _messagesWritten },
+		{ "messages_total_estimate", _messagesCount },
+		{ "chat_index", _dialogIndex },
+	};
+	const auto bytes = QJsonDocument(progress).toJson(QJsonDocument::Compact);
+	auto file = QSaveFile(_settings.path + u"progress.json"_q);
+	if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+		LOG(("Export Info: Could not write message progress JSON."));
+	}
+	if (_environment.archiveAccountId && !TeleForge::Storage::saveActiveExport(
+			_environment.archiveAccountId,
+			_settings.path.toUtf8().toStdString(),
+			ActiveExportSnapshot(_settings, progress))) {
+		LOG(("Export Info: Could not journal message progress."));
+	}
+}
+
 bool ControllerObject::writeMessages(Data::MessagesSlice &&slice) {
 	if (slice.list.empty()) return true;
 	if (!_deleted.empty()) {
@@ -669,7 +736,15 @@ bool ControllerObject::writeMessages(Data::MessagesSlice &&slice) {
 			return a.id < b.id;
 		});
 	}
-	return !ioCatchError(_writer->writeDialogSlice(slice));
+	const auto written = ranges::count_if(slice.list, [&](const Data::Message &message) {
+		return !Data::SkipMessageByDate(message, _settings);
+	});
+	if (ioCatchError(_writer->writeDialogSlice(slice))) {
+		return false;
+	}
+	_messagesWritten += written;
+	persistMessageProgress();
+	return true;
 }
 
 bool ControllerObject::flushDeleted() {
@@ -680,6 +755,7 @@ bool ControllerObject::flushDeleted() {
 			_deleted.erase(_deleted.begin());
 		}
 		if (ioCatchError(_writer->writeDialogSlice(slice))) return false;
+		_messagesWritten += slice.list.size();
 	}
 	return true;
 }
@@ -692,21 +768,23 @@ void ControllerObject::exportNextDialog() {
 			if (!prepareDeleted(info) || ioCatchError(_writer->writeDialogStart(info))) {
 				return false;
 			}
-			_messagesWritten = 0;
+			_messagesWritten = _messagesReceived = _settings.resumeMessagesWritten;
 			_messagesCount = ranges::accumulate(
 				info.messagesCountPerSplit,
 				0);
 			setState(stateDialogs(DownloadProgress()));
 			return true;
 		}, [=](DownloadProgress progress) {
+			if (progress.messagesReceived) {
+				_messagesReceived += progress.messagesReceived;
+				persistMessageProgress();
+			}
 			setState(stateDialogs(progress));
 			return true;
 		}, [=](Data::MessagesSlice &&result) {
-			const auto count = result.list.size();
 			if (!writeMessages(std::move(result))) {
 				return false;
 			}
-			_messagesWritten += count;
 			setState(stateDialogs(DownloadProgress()));
 			return true;
 		}, [=] {
@@ -738,11 +816,18 @@ ProcessingState ControllerObject::prepareState(
 	result.substepsPassed = _substepsPassed;
 	result.substepsNow = substepsInStep(_lastProcessingStep);
 	result.substepsTotal = _substepsTotal;
+	for (const auto &file : _api.activeDownloads()) {
+		result.mediaDownloads.push_back({
+			QFileInfo(file.path).fileName(), file.ready, file.total });
+	}
+	result.resumedMessages = _settings.resumeMessagesWritten;
+	result.duplicatesRemoved = _api.fileDedupSaved();
+	result.dedupBytesSaved = _api.dedupBytesSaved();
 	return result;
 }
 
 ProcessingState ControllerObject::stateInitializing() const {
-	return ProcessingState();
+	return ProcessingState{ .resumedMessages = _settings.resumeMessagesWritten };
 }
 
 ProcessingState ControllerObject::stateDialogsList(int processed) const {
@@ -845,7 +930,7 @@ void ControllerObject::fillMessagesState(
 		: (dialog->type == Data::DialogInfo::Type::VerifyCodes)
 		? ProcessingState::EntityType::VerifyCodes
 		: ProcessingState::EntityType::Chat;
-	result.itemIndex = _messagesWritten + progress.itemIndex;
+	result.itemIndex = std::max(_messagesReceived, _messagesWritten);
 	result.itemCount = std::max(_messagesCount, result.itemIndex);
 	result.bytesRandomId = progress.randomId;
 	if (!progress.path.isEmpty()) {
@@ -879,21 +964,23 @@ void ControllerObject::exportTopic() {
 		_settings.singlePeer,
 		_topicRootId,
 		[=](int count) {
-			_messagesWritten = 0;
+			_messagesWritten = _messagesReceived = 0;
 			_messagesCount = count;
 			setState(stateTopic(DownloadProgress()));
 			return true;
 		},
 		[=](DownloadProgress progress) {
+			if (progress.messagesReceived) {
+				_messagesReceived += progress.messagesReceived;
+				persistMessageProgress();
+			}
 			setState(stateTopic(progress));
 			return true;
 		},
 		[=](Data::MessagesSlice &&slice) {
-			const auto count = slice.list.size();
 			if (!writeMessages(std::move(slice))) {
 				return false;
 			}
-			_messagesWritten += count;
 			setState(stateTopic(DownloadProgress()));
 			return true;
 		},
@@ -917,7 +1004,7 @@ ProcessingState ControllerObject::stateTopic(
 		result.entityName = _topicTitle;
 		result.entityIndex = 0;
 		result.entityCount = 1;
-		result.itemIndex = _messagesWritten + progress.itemIndex;
+		result.itemIndex = std::max(_messagesReceived, _messagesWritten);
 		result.itemCount = std::max(_messagesCount, result.itemIndex);
 		result.bytesRandomId = progress.randomId;
 		if (!progress.path.isEmpty()) {
@@ -955,10 +1042,19 @@ void ControllerObject::setFinishedState() {
 		}
 		path = zipPath;
 	}
+	if (_environment.archiveAccountId && !TeleForge::Storage::saveActiveExport(
+			_environment.archiveAccountId,
+			_settings.path.toUtf8().toStdString(),
+			{})) {
+		LOG(("Export Info: Could not clear the active export journal."));
+	}
 	setState(FinishedState{
 		path,
 		_stats.filesCount(),
-		_stats.bytesCount() });
+		_stats.bytesCount(),
+		_settings.resumeMessagesWritten,
+		_api.fileDedupSaved(),
+		_api.dedupBytesSaved() });
 	LOG(("Export Info: Finished, %1 files, %2 bytes, %3 deduplicated."
 		).arg(_stats.filesCount()
 		).arg(_stats.bytesCount()

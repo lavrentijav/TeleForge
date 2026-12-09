@@ -6,9 +6,19 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/view/export_view_progress.h"
+#include "export/export_manager.h"
+
+#include <QtCore/QCoreApplication>
+#include <QtWidgets/QListWidget>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QToolButton>
+#include <QtWidgets/QProgressBar>
+#include <QtWidgets/QScrollArea>
+#include <QtWidgets/QVBoxLayout>
 
 #include "ui/effects/animations.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/scroll_area.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/vertical_layout.h"
@@ -19,6 +29,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Export {
 namespace View {
 namespace {
+
+QString ExportProgressNotice() {
+	return QCoreApplication::translate("ExportProgress",
+		"Closing this window keeps the export running. Pending chats are saved "
+		"when you quit. An active export can resume only if it has a supported "
+		"JSON checkpoint.");
+}
+
+constexpr auto kQueueHeight = 44;
+constexpr auto kQueueListHeight = 95;
+constexpr auto kMediaHeight = 124;
+
+void SetSectionVisible(Ui::FixedHeightWidget *section, bool visible, int height) {
+	section->resize(section->width(), visible ? height : 0);
+	section->setVisible(visible);
+}
 
 constexpr auto kShowSkipFileTimeout = 5 * crl::time(1000);
 
@@ -86,7 +112,7 @@ void ProgressWidget::Row::updateData(Content::Row &&data) {
 			_current.progress.stop();
 		}
 	}
-	updateControlsGeometry(width());
+	resizeToWidth(width());
 	update();
 }
 
@@ -182,7 +208,7 @@ void ProgressWidget::Row::removeOldInstance(
 
 int ProgressWidget::Row::resizeGetHeight(int newWidth) {
 	updateControlsGeometry(newWidth);
-	return st::exportProgressRowHeight;
+	return _data.id.isEmpty() ? 0 : st::exportProgressRowHeight;
 }
 
 void ProgressWidget::Row::paintEvent(QPaintEvent *e) {
@@ -242,13 +268,71 @@ ProgressWidget::ProgressWidget(
 	QWidget *parent,
 	rpl::producer<Content> content)
 : RpWidget(parent)
-, _body(this)
 , _fileShowSkipTimer([=] { _skipFile->show(anim::type::normal); }) {
-	widthValue(
-	) | rpl::on_next([=](int width) {
-		_body->resizeToWidth(width);
-		_body->moveToLeft(0, 0);
-	}, _body->lifetime());
+	const auto scroll = Ui::CreateChild<Ui::ScrollArea>(this);
+	_body = scroll->setOwnedWidget(object_ptr<Ui::VerticalLayout>(scroll));
+	const auto padding = st::exportProgressRowPadding;
+	const auto horizontal = style::margins(padding.left(), 0, padding.right(), 0);
+
+	_queueWrap = _body->add(object_ptr<Ui::FixedHeightWidget>(_body.data(), 0), horizontal);
+	auto queueLayout = new QVBoxLayout(_queueWrap);
+	queueLayout->setSizeConstraint(QLayout::SetNoConstraint);
+	queueLayout->setContentsMargins(0, 0, 0, 0);
+	_queueProgress = new QProgressBar(_queueWrap);
+	_queueToggle = new QToolButton(_queueWrap);
+	_queueToggle->setCheckable(true);
+	_queueToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	_queueToggle->setArrowType(Qt::RightArrow);
+	queueLayout->addWidget(_queueToggle);
+	_queueProgress->setTextVisible(false);
+	_queueProgress->setFixedHeight(10);
+	queueLayout->addWidget(_queueProgress);
+	_queueListWrap = _body->add(
+		object_ptr<Ui::FixedHeightWidget>(_body.data(), 0), horizontal);
+	auto listLayout = new QVBoxLayout(_queueListWrap);
+	listLayout->setContentsMargins(0, 0, 0, 0);
+	_queueList = new QListWidget(_queueListWrap);
+	connect(_queueToggle, &QToolButton::toggled, this, [=](bool expanded) {
+		_queueToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+		SetSectionVisible(_queueListWrap,
+			expanded && _queueProgress->maximum() > 1, kQueueListHeight);
+	});
+	_queueList->setSelectionMode(QAbstractItemView::SingleSelection);
+	_queueList->setDragDropMode(QAbstractItemView::InternalMove);
+	_queueList->setDefaultDropAction(Qt::MoveAction);
+	_queueList->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+	_queueList->setToolTip(u"Drag waiting chats to reorder the export queue"_q);
+	listLayout->addWidget(_queueList);
+	_queueListWrap->hide();
+	_queueWrap->hide();
+
+	_mediaWrap = _body->add(object_ptr<Ui::FixedHeightWidget>(_body.data(), 0), horizontal);
+	auto mediaLayout = new QVBoxLayout(_mediaWrap);
+	mediaLayout->setContentsMargins(0, 0, 0, 0);
+	auto mediaScroll = new QScrollArea(_mediaWrap);
+	mediaScroll->setWidgetResizable(true);
+	mediaScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+	mediaScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	auto media = new QWidget();
+	auto bars = new QVBoxLayout(media);
+	bars->setContentsMargins(4, 4, 4, 4);
+	for (auto i = 0; i != 32; ++i) {
+		auto label = new QLabel(media);
+		label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		label->hide();
+		bars->addWidget(label);
+		_mediaLabels.push_back(label);
+		auto bar = new QProgressBar(media);
+		bar->setTextVisible(false);
+		bar->setFixedHeight(10);
+		bar->hide();
+		bars->addWidget(bar);
+		_mediaBars.push_back(bar);
+	}
+	bars->addStretch();
+	mediaScroll->setWidget(media);
+	mediaLayout->addWidget(mediaScroll);
+	_mediaWrap->hide();
 
 	auto skipFileWrap = _body->add(object_ptr<Ui::FixedHeightWidget>(
 		_body.data(),
@@ -265,7 +349,7 @@ ProgressWidget::ProgressWidget(
 	_about = _body->add(
 		object_ptr<Ui::FlatLabel>(
 			this,
-			tr::lng_export_progress(tr::now),
+			ExportProgressNotice(),
 			st::exportAboutLabel),
 		st::exportAboutPadding);
 
@@ -288,6 +372,59 @@ ProgressWidget::ProgressWidget(
 		tr::lng_export_stop(),
 		st::exportCancelButton);
 	setupBottomButton(_cancel.get());
+	const auto footerHeight = _cancel->height() + 2 * st::exportCancelBottom;
+	sizeValue() | rpl::on_next([=](QSize size) {
+		scroll->resize(size.width(), std::max(0, size.height() - footerHeight));
+		_body->resizeToWidth(size.width());
+	}, lifetime());
+}
+
+void ProgressWidget::bindQueue(
+		rpl::producer<QueueViewState> queue,
+		Fn<void(int, int)> move) {
+	connect(_queueList->model(), &QAbstractItemModel::rowsMoved, this,
+		[move = std::move(move)](const QModelIndex &, int from, int last,
+				const QModelIndex &, int destination) {
+			if (from == last) {
+				move(from, destination > from ? destination - 1 : destination);
+			}
+		});
+	std::move(queue) | rpl::on_next([=](const QueueViewState &state) {
+		_queueProgress->setRange(0, std::max(1, state.total));
+		_queueProgress->setValue(state.completed);
+		_queueList->clear();
+		_queueList->addItems(state.pending);
+		_queueToggle->setText(u"%1 · %2 / %3"_q
+			.arg(tr::lng_export_state_chats(tr::now)).arg(state.completed).arg(state.total));
+		SetSectionVisible(_queueWrap, state.total > 1, kQueueHeight);
+		SetSectionVisible(_queueListWrap,
+			state.total > 1 && _queueToggle->isChecked(), kQueueListHeight);
+	}, lifetime());
+}
+
+void ProgressWidget::updateMediaDownloads(
+		const std::vector<MediaDownloadState> &downloads) {
+	for (auto i = 0; i != int(_mediaBars.size()); ++i) {
+		const auto bar = _mediaBars[i];
+		const auto label = _mediaLabels[i];
+		if (i >= int(downloads.size())) {
+			bar->hide();
+			label->hide();
+			continue;
+		}
+		const auto &file = downloads[i];
+		bar->setRange(0, file.total > 0 ? 1000 : 0);
+		if (file.total > 0) {
+			bar->setValue(int(std::clamp(double(file.ready) / file.total, 0., 1.) * 1000));
+		}
+		bar->setToolTip(file.name);
+		label->setToolTip(file.name);
+		label->setText(u"%1 · %2 · %3"_q.arg(i + 1).arg(file.name.left(30))
+			.arg(file.total > 0 ? QString::number(bar->value() / 10) + '%' : u"—"_q));
+		label->show();
+		bar->show();
+	}
+	SetSectionVisible(_mediaWrap, !downloads.empty(), kMediaHeight);
 }
 
 rpl::producer<uint64> ProgressWidget::skipFileClicks() const {
@@ -317,9 +454,17 @@ void ProgressWidget::setupBottomButton(not_null<Ui::RoundButton*> button) {
 }
 
 void ProgressWidget::updateState(Content &&content) {
+	updateMediaDownloads(content.mediaDownloads);
 	if (!content.rows.empty() && content.rows[0].id == Content::kDoneId) {
 		showDone();
 	}
+
+	const auto done = !content.rows.empty() && content.rows[0].id == Content::kDoneId;
+	auto about = done ? tr::lng_export_about_done(tr::now) : ExportProgressNotice();
+	if (!content.exportDetails.isEmpty()) {
+		about += '\n' + content.exportDetails;
+	}
+	_about->setText(about);
 
 	if (content.timeLeft.isEmpty()) {
 		_timeLeft->hide();
@@ -328,30 +473,31 @@ void ProgressWidget::updateState(Content &&content) {
 		_timeLeft->show();
 	}
 
+	const auto fileRandomId = !content.rows.empty()
+		? content.rows.back().randomId
+		: uint64(0);
+	const auto hasChat = ranges::any_of(content.rows, [](const Content::Row &row) {
+		return row.id.startsWith(u"chat"_q) || row.id == u"topic"_q;
+	});
 	const auto wasCount = _rows.size();
 	auto index = 0;
 	for (auto &row : content.rows) {
+		if (row.id.isEmpty() || (hasChat && row.id == u"main"_q)
+			|| (row.randomId && !content.mediaDownloads.empty())) {
+			continue;
+		}
 		if (index < _rows.size()) {
 			_rows[index]->updateData(std::move(row));
 		} else {
-			if (index > 0) {
-				_body->insert(
-					index * 2 - 1,
-					object_ptr<Ui::FixedHeightWidget>(
-						this,
-						st::exportProgressRowSkip));
-			}
+			const auto padding = st::exportProgressRowPadding;
 			_rows.push_back(_body->insert(
-				index * 2,
-				object_ptr<Row>(this, std::move(row)),
-				st::exportProgressRowPadding));
+				2 + index,
+				object_ptr<Row>(_body.data(), std::move(row)),
+				style::margins(padding.left(), 0, padding.right(), 0)));
 			_rows.back()->show();
 		}
 		++index;
 	}
-	const auto fileRandomId = !content.rows.empty()
-		? content.rows.back().randomId
-		: uint64(0);
 	if (_fileRandomId != fileRandomId) {
 		_fileShowSkipTimer.cancel();
 		_skipFile->hide(anim::type::normal);

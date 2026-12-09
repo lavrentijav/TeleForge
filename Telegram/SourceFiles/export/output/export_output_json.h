@@ -12,6 +12,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/export_settings.h"
 #include "export/data/export_data_types.h"
 
+#include <QtCore/QSaveFile>
+#include <QtCore/QJsonArray>
+
 namespace Export {
 namespace Output {
 namespace details {
@@ -83,7 +86,12 @@ private:
 		bool isLeft = false;
 		QString relativePath;
 		int messagesCount = 0;
+		int32 lastMessageId = 0;
+		std::optional<Data::HistoryPosition> historyPosition;
+		bool complete = false;
 		std::vector<QString> chunks;
+		QJsonArray aliasChunks;
+		int64 lastAliasId = 0;
 	};
 
 	[[nodiscard]] QByteArray pushNesting(Context::Type type);
@@ -114,6 +122,7 @@ private:
 	[[nodiscard]] Result writeChatsIndex();
 	[[nodiscard]] Result writeManifest();
 	[[nodiscard]] Result writeChatInfo(const ChatEntry &entry);
+	[[nodiscard]] Result writeChatAliases(const ChatEntry &entry);
 
 	Settings _settings;
 	Environment _environment;
@@ -128,10 +137,11 @@ private:
 	// Stream for the current per-chat messages chunk.
 	Context _chatContext;
 	bool _chatHadItem = false;
-	bool _chatChunkOpen = false;
 	int _chatChunkIndex = 0;
 	int _chatMessagesInChunk = 0;
-	std::unique_ptr<File> _chatOutput;
+	std::unique_ptr<QSaveFile> _chatOutput;
+	int64 _chatChunkBytes = 0;
+	QJsonArray _chunkAliases;
 
 	ChatEntry _currentChat;
 	std::vector<ChatEntry> _pendingChats;

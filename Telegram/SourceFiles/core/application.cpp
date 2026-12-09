@@ -1175,7 +1175,7 @@ bool Application::exportPreventsQuit() {
 	if (_exportManager->inProgress()) {
 		_exportManager->stopWithConfirmation([] {
 			Quit();
-		});
+		}, true);
 		return true;
 	}
 	return false;

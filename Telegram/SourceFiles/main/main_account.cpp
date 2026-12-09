@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "tfc/features/ghost/tf_ghost_read.h"
 #include "base/platform/base_platform_info.h"
 #include "core/application.h"
+#include "export/export_manager.h"
+#include "base/call_delayed.h"
 #include "storage/storage_account.h"
 #include "storage/storage_domain.h" // Storage::StartResult.
 #include "storage/serialize_common.h"
@@ -198,6 +200,10 @@ void Account::createSession(
 		local().readSelf(_session.get(), serialized, streamVersion);
 	}
 	_sessionValue = _session.get();
+	const auto session = _session.get();
+	base::call_delayed(crl::time(2000), session, [=] {
+		Core::App().exportManager().restoreQueue(session);
+	});
 
 	Ensures(_session != nullptr);
 }

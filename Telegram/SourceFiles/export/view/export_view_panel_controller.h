@@ -50,7 +50,7 @@ public:
 	}
 
 	void activatePanel();
-	void stopWithConfirmation(Fn<void()> callback = nullptr);
+	void stopWithConfirmation(Fn<void()> callback = nullptr, bool quitting = false);
 
 	[[nodiscard]] rpl::producer<> stopRequests() const;
 
@@ -67,6 +67,8 @@ public:
 			return content;
 		});
 	}
+
+	[[nodiscard]] rpl::producer<Content> compactProgressState() const;
 
 private:
 	void fillParams(const PasswordCheckState &state);

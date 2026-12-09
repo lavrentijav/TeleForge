@@ -26,9 +26,11 @@ struct Content {
 	};
 
 	std::vector<Row> rows;
+	std::vector<MediaDownloadState> mediaDownloads;
 
 	// Human readable time left, based on the current export speed.
 	QString timeLeft;
+	QString exportDetails;
 
 	static const QString kDoneId;
 

@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/timer.h"
 
 namespace Ui {
+class FixedHeightWidget;
 class VerticalLayout;
 class RoundButton;
 class FlatLabel;
@@ -21,7 +22,13 @@ template <typename Widget>
 class FadeWrap;
 } // namespace Ui
 
+class QLabel;
+class QToolButton;
+class QListWidget;
+class QProgressBar;
+
 namespace Export {
+struct QueueViewState;
 namespace View {
 
 class ProgressWidget : public Ui::RpWidget {
@@ -30,6 +37,7 @@ public:
 		QWidget *parent,
 		rpl::producer<Content> content);
 
+	void bindQueue(rpl::producer<QueueViewState> queue, Fn<void(int, int)> move);
 	rpl::producer<uint64> skipFileClicks() const;
 	rpl::producer<> cancelClicks() const;
 	rpl::producer<> doneClicks() const;
@@ -41,10 +49,20 @@ private:
 	void updateState(Content &&content);
 	void showDone();
 
+	void updateMediaDownloads(const std::vector<MediaDownloadState> &downloads);
+
+	QToolButton *_queueToggle = nullptr;
+	Ui::FixedHeightWidget *_queueListWrap = nullptr;
+	QListWidget *_queueList = nullptr;
+	QProgressBar *_queueProgress = nullptr;
+	Ui::FixedHeightWidget *_queueWrap = nullptr;
+	Ui::FixedHeightWidget *_mediaWrap = nullptr;
+	std::vector<QProgressBar*> _mediaBars;
+	std::vector<QLabel*> _mediaLabels;
 	Content _content;
 
 	class Row;
-	object_ptr<Ui::VerticalLayout> _body;
+	QPointer<Ui::VerticalLayout> _body;
 	std::vector<not_null<Row*>> _rows;
 
 	base::unique_qptr<Ui::FadeWrap<Ui::LinkButton>> _skipFile;

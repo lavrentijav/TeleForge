@@ -29,6 +29,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_export.h"
 #include "styles/style_layers.h"
 
+#include <QtCore/QCoreApplication>
+
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -41,14 +43,17 @@ namespace {
 constexpr auto kSaveSettingsTimeout = crl::time(1000);
 
 // How far back the estimated time left looks to estimate the current speed.
-constexpr auto kEtaWindow = crl::time(8000);
-constexpr auto kEtaMinSpan = crl::time(2000);
+constexpr auto kEtaWindow = crl::time(60000);
+constexpr auto kEtaMinSpan = crl::time(5000);
 
 // Estimates the remaining export time from the overall progress speed.
 [[nodiscard]] float64 ExportProgress(const ProcessingState &state) {
 	const auto total = double(std::max(state.substepsTotal, 1));
 	auto partial = 0.;
-	if (state.entityCount > 0) {
+	if (state.itemCount > 0 && state.entityCount > 0) {
+		partial = (state.entityIndex + std::clamp(
+			double(state.itemIndex) / state.itemCount, 0., 1.)) / state.entityCount;
+	} else if (state.entityCount > 0) {
 		partial = double(state.entityIndex) / state.entityCount;
 	} else if (state.itemCount > 0) {
 		partial = double(state.itemIndex) / state.itemCount;
@@ -88,6 +93,9 @@ constexpr auto kEtaMinSpan = crl::time(2000);
 		return QString();
 	}
 	const auto now = crl::now();
+	if (!samples.empty() && now - samples.back().first < 1000) {
+		return smoothedSeconds ? FormatTimeLeft(smoothedSeconds) : QString();
+	}
 	samples.emplace_back(now, progress);
 	while (samples.size() > 2 && now - samples.front().first > kEtaWindow) {
 		samples.pop_front();
@@ -111,7 +119,7 @@ constexpr auto kEtaMinSpan = crl::time(2000);
 		return QString();
 	}
 	smoothedSeconds = smoothedSeconds
-		? int(std::llround(smoothedSeconds * 0.6 + seconds * 0.4))
+		? int(std::llround(smoothedSeconds * 0.85 + seconds * 0.15))
 		: seconds;
 	return FormatTimeLeft(smoothedSeconds);
 }
@@ -245,6 +253,8 @@ PanelController::PanelController(
 Settings PanelController::templateSettings() const {
 	auto result = *_settings;
 	result.singlePeer = MTP_inputPeerEmpty();
+	result.resumeAfterMessageId = 0;
+	result.resumeMessagesWritten = 0;
 	result.singlePeerFrom = result.singlePeerTill = 0;
 	result.singleTopicRootId = 0;
 	result.singleTopicPeerId = 0;
@@ -409,6 +419,33 @@ void PanelController::showError(const QString &text) {
 	_panel->setHideOnDeactivate(false);
 }
 
+rpl::producer<Content> PanelController::compactProgressState() const {
+	return rpl::combine(
+		progressState(),
+		Core::App().exportManager().queueView(),
+		[](const Content &full, const QueueViewState &queue) {
+			auto result = Content();
+			if (full.rows.empty()) {
+				return result;
+			}
+			const auto done = full.rows.front().id == Content::kDoneId;
+			if (queue.total > 1 && (!done || !queue.pending.isEmpty())) {
+				result.rows.push_back({
+					u"queue"_q,
+					tr::lng_export_state_chats(tr::now),
+					u"%1 / %2"_q.arg(queue.completed).arg(queue.total),
+					double(queue.completed) / queue.total,
+				});
+				return result;
+			}
+			const auto row = ranges::find_if(full.rows, [](const Content::Row &row) {
+				return row.id.startsWith(u"chat"_q) || row.id == u"topic"_q;
+			});
+			result.rows.push_back(row != end(full.rows) ? *row : full.rows.front());
+			return result;
+		});
+}
+
 void PanelController::showProgress() {
 	_settings->availableAt = 0;
 	ClearSuggestStart(_session);
@@ -445,11 +482,19 @@ void PanelController::showProgress() {
 		}
 	}, progress->lifetime());
 
+	progress->bindQueue(Core::App().exportManager().queueView(), [](int from, int to) {
+		Core::App().exportManager().moveQueued(from, to);
+	});
+	auto panelSize = st::exportPanelSize;
+	panelSize.rheight() += 204;
+	_panel->setInnerSize(panelSize);
 	_panel->showInner(std::move(progress));
 	_panel->setHideOnDeactivate(true);
 }
 
-void PanelController::stopWithConfirmation(Fn<void()> callback) {
+void PanelController::stopWithConfirmation(
+		Fn<void()> callback,
+		bool quitting) {
 	if (!v::is<ProcessingState>(_state)) {
 		LOG(("Export Info: Stop Panel Without Confirmation."));
 		stopExport();
@@ -470,9 +515,13 @@ void PanelController::stopWithConfirmation(Fn<void()> callback) {
 	const auto hidden = _panel->isHidden();
 	const auto old = _confirmStopBox;
 	auto box = Ui::MakeConfirmBox({
-		.text = tr::lng_export_sure_stop(),
+		.text = quitting
+			? rpl::single(QCoreApplication::translate("ExportProgress",
+				"Quit TeleForge? Pending exports and completed JSON parts are kept. "
+				"The active export can resume only if a supported checkpoint exists."))
+			: tr::lng_export_sure_stop(),
 		.confirmed = std::move(stop),
-		.confirmText = tr::lng_export_stop(),
+		.confirmText = quitting ? tr::lng_quit_from_tray() : tr::lng_export_stop(),
 		.confirmStyle = &st::attentionBoxButton,
 	});
 	_confirmStopBox = box.data();
@@ -514,11 +563,20 @@ void PanelController::updateState(State &&state) {
 	if (!_panel) {
 		createPanel();
 	}
+	const auto previous = std::get_if<ProcessingState>(&_state);
+	const auto next = std::get_if<ProcessingState>(&state);
+	if (next && (!previous || previous->step != next->step
+		|| previous->entityIndex != next->entityIndex)) {
+		_etaSamples.clear();
+		_etaSeconds = 0;
+	}
 	_state = std::move(state);
 	if (const auto process = std::get_if<ProcessingState>(&_state)) {
-		const auto left = EstimateTimeLeft(_etaSamples, _etaSeconds, *process);
-		_etaText = left.isEmpty()
+		const auto left = (process->step == ProcessingState::Step::DialogsList)
 			? QString()
+			: EstimateTimeLeft(_etaSamples, _etaSeconds, *process);
+		_etaText = left.isEmpty()
+			? u"ETA: —"_q
 			: tr::lng_auction_join_time_left(
 				tr::now,
 				lt_time,

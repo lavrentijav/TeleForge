@@ -614,4 +614,106 @@ QString databasePath() {
 	return TeleForgeDatabasePathQt();
 }
 
+namespace {
+
+struct ExportQueueConnection {
+	sqlite3 *db = nullptr;
+	sqlite3_stmt *statement = nullptr;
+
+	~ExportQueueConnection() {
+		sqlite3_finalize(statement);
+		sqlite3_close(db);
+	}
+
+	bool prepare(std::int64_t accountId, const char *sql, bool active = false) {
+		const auto path = databasePath().toUtf8();
+		return accountId > 0
+			&& sqlite3_open_v2(path.constData(), &db,
+				SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK
+			&& ExecSqlite(db, active
+				? "CREATE TABLE IF NOT EXISTS ActiveExportJournal ("
+					"accountId INTEGER NOT NULL, folder TEXT NOT NULL, "
+					"snapshot TEXT NOT NULL, PRIMARY KEY (accountId, folder))"
+				: "CREATE TABLE IF NOT EXISTS ExportQueueJournal ("
+					"accountId INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")
+			&& sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) == SQLITE_OK
+			&& sqlite3_bind_int64(statement, 1, accountId) == SQLITE_OK;
+	}
+};
+
+} // namespace
+
+bool saveExportQueue(std::int64_t accountId, const std::string &snapshot) {
+	auto connection = ExportQueueConnection();
+	return connection.prepare(accountId, snapshot.empty()
+		? "DELETE FROM ExportQueueJournal WHERE accountId = ?1"
+		: "INSERT INTO ExportQueueJournal (accountId, snapshot) VALUES (?1, ?2) "
+			"ON CONFLICT(accountId) DO UPDATE SET snapshot = excluded.snapshot")
+		&& (snapshot.empty() || sqlite3_bind_text64(connection.statement, 2,
+			snapshot.data(), snapshot.size(), SQLITE_TRANSIENT, SQLITE_UTF8)
+			== SQLITE_OK)
+		&& sqlite3_step(connection.statement) == SQLITE_DONE;
+}
+
+std::optional<std::string> loadExportQueue(std::int64_t accountId) {
+	auto connection = ExportQueueConnection();
+	if (!connection.prepare(accountId,
+			"SELECT snapshot FROM ExportQueueJournal WHERE accountId = ?1")) {
+		return std::nullopt;
+	}
+	const auto result = sqlite3_step(connection.statement);
+	if (result == SQLITE_DONE) {
+		return std::string();
+	} else if (result != SQLITE_ROW) {
+		return std::nullopt;
+	}
+	const auto text = sqlite3_column_text(connection.statement, 0);
+	return text ? std::optional(std::string(
+		reinterpret_cast<const char*>(text),
+		sqlite3_column_bytes(connection.statement, 0))) : std::nullopt;
+}
+
+bool saveActiveExport(
+		std::int64_t accountId,
+		const std::string &folder,
+		const std::string &snapshot) {
+	auto connection = ExportQueueConnection();
+	return !folder.empty() && connection.prepare(accountId, snapshot.empty()
+		? "DELETE FROM ActiveExportJournal WHERE accountId = ?1 AND folder = ?2"
+		: "INSERT INTO ActiveExportJournal (accountId, folder, snapshot) "
+			"VALUES (?1, ?2, ?3) ON CONFLICT(accountId, folder) "
+			"DO UPDATE SET snapshot = excluded.snapshot", true)
+		&& sqlite3_bind_text64(connection.statement, 2, folder.data(),
+			folder.size(), SQLITE_TRANSIENT, SQLITE_UTF8) == SQLITE_OK
+		&& (snapshot.empty() || sqlite3_bind_text64(connection.statement, 3,
+			snapshot.data(), snapshot.size(), SQLITE_TRANSIENT, SQLITE_UTF8)
+			== SQLITE_OK)
+		&& sqlite3_step(connection.statement) == SQLITE_DONE;
+}
+
+std::optional<std::vector<ActiveExportRecord>> loadActiveExports(
+		std::int64_t accountId) {
+	auto connection = ExportQueueConnection();
+	if (!connection.prepare(accountId,
+			"SELECT folder, snapshot FROM ActiveExportJournal "
+			"WHERE accountId = ?1 ORDER BY folder", true)) {
+		return std::nullopt;
+	}
+	auto records = std::vector<ActiveExportRecord>();
+	const auto text = [&](int column) {
+		const auto value = sqlite3_column_text(connection.statement, column);
+		return value ? std::string(reinterpret_cast<const char*>(value),
+			sqlite3_column_bytes(connection.statement, column)) : std::string();
+	};
+	for (;;) {
+		const auto result = sqlite3_step(connection.statement);
+		if (result == SQLITE_DONE) {
+			return records;
+		} else if (result != SQLITE_ROW) {
+			return std::nullopt;
+		}
+		records.push_back({ text(0), text(1) });
+	}
+}
+
 } // namespace TeleForge::Storage

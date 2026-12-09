@@ -1278,8 +1278,16 @@ struct HistoryMessageMarkupButton {
 	int64 buttonId = 0;
 };
 
+struct HistoryPosition {
+	enum class Source { Chat, Topic };
+	Source source = Source::Chat;
+	int split = 0;
+	int32 rawMessageId = 0;
+};
+
 struct Message {
 	int32 id = 0;
+	std::optional<HistoryPosition> historyPosition;
 	TimeId date = 0;
 	TimeId edited = 0;
 	PeerId fromId = 0;

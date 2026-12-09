@@ -26,6 +26,12 @@ namespace Export {
 
 class Controller;
 
+struct QueueViewState {
+	QStringList pending;
+	int completed = 0;
+	int total = 0;
+};
+
 namespace View {
 class PanelController;
 } // namespace View
@@ -36,6 +42,7 @@ public:
 	~Manager();
 
 	void start(not_null<PeerData*> peer);
+	void showPanel(not_null<Main::Session*> session);
 	void start(
 		not_null<Main::Session*> session,
 		const MTPInputPeer &singlePeer = MTP_inputPeerEmpty());
@@ -44,6 +51,9 @@ public:
 		MsgId topicRootId,
 		const QString &topicTitle);
 
+	[[nodiscard]] rpl::producer<QueueViewState> queueView() const;
+	void moveQueued(int from, int to);
+
 	[[nodiscard]] int queuedCount() const {
 		return int(_queue.size());
 	}
@@ -51,8 +61,9 @@ public:
 	[[nodiscard]] rpl::producer<View::PanelController*> currentView() const;
 	[[nodiscard]] bool inProgress() const;
 	[[nodiscard]] bool inProgress(not_null<Main::Session*> session) const;
-	void stopWithConfirmation(Fn<void()> callback);
+	void stopWithConfirmation(Fn<void()> callback, bool keepPending = false);
 	void stop();
+	void restoreQueue(not_null<Main::Session*> session);
 
 private:
 	struct QueuedExport {
@@ -68,6 +79,8 @@ private:
 	void enqueue(QueuedExport &&request);
 	void startQueued(QueuedExport &&request);
 	void scheduleNext();
+	void restorePending(not_null<Main::Session*> session, std::optional<Settings> active);
+	void saveQueue(not_null<Main::Session*> session) const;
 	void reset();
 	void setupPanel(
 		not_null<Main::Session*> session,
@@ -78,7 +91,11 @@ private:
 	std::unique_ptr<View::PanelController> _panel;
 	rpl::event_stream<View::PanelController*> _viewChanges;
 	std::vector<QueuedExport> _queue;
+	rpl::event_stream<> _queueChanges;
+	int _queueCompleted = 0;
+	bool _activeFinished = false;
 	bool _startingNext = false;
+	uint64 _queueGeneration = 0;
 
 };
 

@@ -83,7 +83,9 @@ public:
 		int itemIndex = 0;
 		int64 ready = 0;
 		int64 total = 0;
+		int messagesReceived = 0;
 	};
+	[[nodiscard]] std::vector<DownloadProgress> activeDownloads() const;
 	void requestUserpics(
 		FnMut<bool(Data::UserpicsInfo&&)> start,
 		Fn<bool(DownloadProgress)> progress,
@@ -125,6 +127,10 @@ public:
 	void finishExport(FnMut<void()> done);
 	void skipFile(uint64 randomId);
 	void cancelExportFast();
+
+	[[nodiscard]] int64 dedupBytesSaved() const {
+		return _dedupBytesSaved;
+	}
 
 	[[nodiscard]] uint64 fileDedupSaved() const {
 		return _dedupFilesSaved;
@@ -302,6 +308,9 @@ private:
 		Fn<bool(FileProgress)> progress,
 		FnMut<void(QString)> done);
 	void loadFilePart(const std::shared_ptr<FileProcess> &process);
+	void watchFileTimeout(const std::shared_ptr<FileProcess> &process, crl::time delay);
+	void startDeferredFiles();
+	void restartStalledProxy(int dcId);
 	void filePartDone(
 		const std::shared_ptr<FileProcess> &process,
 		int64 offset,
@@ -362,6 +371,8 @@ private:
 	void error(const QString &text);
 	void ioError(const Output::Result &result);
 
+	const base::weak_qptr<MTP::Instance> _instance;
+	const Fn<void(FnMut<void()>)> _runner;
 	MTP::ConcurrentSender _mtp;
 	std::optional<uint64> _takeoutId;
 
@@ -384,6 +395,8 @@ private:
 	std::unique_ptr<ProfileMusicProcess> _profileMusicProcess;
 	std::unique_ptr<OtherDataProcess> _otherDataProcess;
 	std::vector<std::shared_ptr<FileProcess>> _fileProcesses;
+	std::deque<std::shared_ptr<FileProcess>> _deferredFiles;
+	std::map<int, crl::time> _proxyRestartAt;
 	std::map<std::pair<uint64, uint64>, std::shared_ptr<FileProcess>>
 		_activeFiles;
 
@@ -398,6 +411,7 @@ private:
 	std::map<QByteArray, QString> _contentPaths;
 	std::deque<QByteArray> _contentOrder;
 	uint64 _dedupFilesSaved = 0;
+	int64 _dedupBytesSaved = 0;
 
 	// While a download with attached waiters finishes, its completion callbacks
 	// run one by one. Defer the slice finalization until all of them applied
@@ -407,7 +421,7 @@ private:
 
 	// Number of concurrent media downloads: adapts from a small warm-up up to
 	// _fileProcessesMax as files complete successfully.
-	int _fileProcessesMax = 8;
+	int _fileProcessesMax = 32;
 	int _fileProcessesLimit = 1;
 	bool _fileProcessesAdaptive = true;
 	std::unique_ptr<LeftChannelsProcess> _leftChannelsProcess;

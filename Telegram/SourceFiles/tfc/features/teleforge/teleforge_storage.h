@@ -167,4 +167,24 @@ void storeSyncArtifact(const SyncArtifactRecord &record);
 
 [[nodiscard]] QString databasePath();
 
+// A versioned queue journal belongs to one account. An empty snapshot clears it.
+[[nodiscard]] bool saveExportQueue(
+	std::int64_t accountId,
+	const std::string &snapshot);
+[[nodiscard]] std::optional<std::string> loadExportQueue(
+	std::int64_t accountId);
+
+[[nodiscard]] bool saveActiveExport(
+	std::int64_t accountId,
+	const std::string &folder,
+	const std::string &snapshot);
+
+struct ActiveExportRecord {
+	std::string folder;
+	std::string snapshot;
+};
+
+[[nodiscard]] std::optional<std::vector<ActiveExportRecord>> loadActiveExports(
+	std::int64_t accountId);
+
 } // namespace TeleForge::Storage

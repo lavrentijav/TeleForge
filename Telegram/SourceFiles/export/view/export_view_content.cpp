@@ -16,12 +16,33 @@ namespace View {
 
 const QString Content::kDoneId = "done";
 
+namespace {
+
+QString ExportDetails(int resumed, uint64 duplicates, int64 saved) {
+	auto result = QStringList();
+	if (resumed) {
+		result.push_back(tr::lng_export_resume_details(tr::now,
+			lt_amount, QString::number(resumed)));
+	}
+	if (duplicates) {
+		result.push_back(tr::lng_export_dedup_details(tr::now,
+			lt_amount, QString::number(duplicates),
+			lt_size, Ui::FormatSizeText(saved)));
+	}
+	return result.join('\n');
+}
+
+} // namespace
+
 Content ContentFromState(
 		not_null<Settings*> settings,
 		const ProcessingState &state) {
 	using Step = ProcessingState::Step;
 
 	auto result = Content();
+	result.mediaDownloads = state.mediaDownloads;
+	result.exportDetails = ExportDetails(
+		state.resumedMessages, state.duplicatesRemoved, state.dedupBytesSaved);
 	const auto push = [&](
 			const QString &id,
 			const QString &label,
@@ -169,6 +190,8 @@ Content ContentFromState(
 
 Content ContentFromState(const FinishedState &state) {
 	auto result = Content();
+	result.exportDetails = ExportDetails(
+		state.resumedMessages, state.duplicatesRemoved, state.dedupBytesSaved);
 	result.rows.push_back({
 		Content::kDoneId,
 		tr::lng_export_finished(tr::now),

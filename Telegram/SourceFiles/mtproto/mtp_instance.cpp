@@ -2042,6 +2042,14 @@ void Instance::restart(ShiftedDcId shiftedDcId) {
 	_private->restart(shiftedDcId);
 }
 
+void RestartProxyTransport(not_null<Instance*> instance, ShiftedDcId shiftedDcId) {
+	if (Core::App().settings().proxy().isEnabled()) {
+		LOG(("MTP Info: Reconnecting stalled proxy transport for DC %1."
+			).arg(BareDcId(shiftedDcId)));
+		instance->restart(shiftedDcId);
+	}
+}
+
 int32 Instance::dcstate(ShiftedDcId shiftedDcId) {
 	return _private->dcstate(shiftedDcId);
 }

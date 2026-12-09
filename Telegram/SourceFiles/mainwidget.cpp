@@ -1116,7 +1116,7 @@ void MainWidget::callTopBarHeightUpdated(int callTopBarHeight) {
 void MainWidget::setCurrentExportView(Export::View::PanelController *view) {
 	_currentExportView = view;
 	if (_currentExportView) {
-		_currentExportView->progressState(
+		_currentExportView->compactProgressState(
 		) | rpl::on_next([=](Export::View::Content &&data) {
 			if (!data.rows.empty()
 				&& data.rows[0].id == Export::View::Content::kDoneId) {

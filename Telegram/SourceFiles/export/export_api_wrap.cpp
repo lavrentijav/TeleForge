@@ -10,31 +10,58 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/export_settings.h"
 #include "export/data/export_data_types.h"
 #include "export/output/export_output_result.h"
+#include "export/output/export_output_abstract.h"
 #include "export/output/export_output_file.h"
 #include "mtproto/mtproto_response.h"
+#include "mtproto/mtp_instance.h"
 #include "base/bytes.h"
 #include "base/options.h"
 #include "base/random.h"
+#include "base/call_delayed.h"
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QFile>
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
 #include <set>
 #include <deque>
+
+namespace MTP {
+void RestartProxyTransport(not_null<Instance*> instance, ShiftedDcId shiftedDcId);
+} // namespace MTP
 
 namespace Export {
 namespace {
 
+QString MediaStoreCategory(const QString &relativePath) {
+	const auto directory = QFileInfo(relativePath).dir().dirName();
+	if (directory == u"photos"_q || directory == u"profile_pictures"_q) {
+		return u"photos"_q;
+	} else if (directory == u"video_files"_q || directory == u"round_video_messages"_q) {
+		return u"videos"_q;
+	} else if (directory == u"voice_messages"_q || directory == u"audio_files"_q) {
+		return u"audio"_q;
+	} else if (directory == u"stickers"_q || directory == u"animations"_q) {
+		return directory;
+	}
+	return u"documents"_q;
+}
+
 constexpr auto kUserpicsSliceLimit = 100;
 constexpr auto kFileChunkSize = 8 * 128 * 1024;
 constexpr auto kFileRequestsCount = 3;
+constexpr auto kMediaStartTimeout = crl::time(10000);
+constexpr auto kMediaIdleTimeout = crl::time(90000);
+constexpr auto kMediaTimeoutRetries = 2;
 // Default number of media files downloaded at the same time. Can be raised
 // (up to kFileProcessesMaxLimit) with the TELEFORGE_EXPORT_FILES env var.
-constexpr auto kFileProcessesDefaultLimit = 8;
+constexpr auto kFileProcessesDefaultLimit = 32;
 constexpr auto kFileProcessesMaxLimit = 32;
 // How many content hashes are remembered for cross-id deduplication.
 constexpr auto kContentIndexSize = 100000;
 //constexpr auto kFileNextRequestDelay = crl::time(20);
 constexpr auto kChatsSliceLimit = 100;
 constexpr auto kMessagesSliceLimit = 100;
+constexpr auto kChatMediaBatchPages = 4;
 constexpr auto kTopPeerSliceLimit = 100;
 constexpr auto kFileMaxSize = 4000 * int64(1024 * 1024);
 constexpr auto kLocationCacheSize = 100'000;
@@ -536,7 +563,9 @@ struct ApiWrap::OtherDataProcess {
 
 struct ApiWrap::FileProcess {
 	FileProcess(const QString &path, Output::Stats *stats);
+	~FileProcess();
 
+	QString stagingPath;
 	Output::File file;
 	QString relativePath;
 
@@ -557,6 +586,8 @@ struct ApiWrap::FileProcess {
 	std::deque<Request> requests;
 	mtpRequestId requestId = 0;
 	bool finished = false;
+	crl::time lastActivity = 0;
+	int timeoutRetries = 0;
 
 	// SHA-256 of the written content, fed in file order as chunks are saved.
 	QCryptographicHash hasher{QCryptographicHash::Sha256};
@@ -625,6 +656,7 @@ struct ApiWrap::AbstractMessagesProcess {
 	bool lastSlice = false;
 	int hydrationIndex = 0;
 	int fileIndex = 0;
+	int emojiIndex = 0;
 	int messageFileWorkIndex = 0;
 	int messageFileWorkMessageIndex = -1;
 };
@@ -641,8 +673,9 @@ struct ApiWrap::ChatProcess : AbstractMessagesProcess {
 	// range, so the first empty answer is retried without the wrapper.
 	bool ignoreSplitRanges = false;
 
-	// The next history page is requested while the current one is still
-	// saving its media, so the network request doesn't wait for files.
+	// Keep one bounded media batch ahead of the current writer batch.
+	Data::MessagesSlice collecting;
+	int collectedPages = 0;
 	std::optional<Data::MessagesSlice> prefetched;
 	bool prefetchedLast = false;
 	bool requesting = false;
@@ -771,7 +804,15 @@ std::optional<QString> ApiWrap::LoadedFileCache::find(
 }
 
 ApiWrap::FileProcess::FileProcess(const QString &path, Output::Stats *stats)
-: file(path, stats) {
+: stagingPath(path)
+, file(stagingPath, stats) {
+}
+
+ApiWrap::FileProcess::~FileProcess() {
+	if (!stagingPath.isEmpty()) {
+		file.close();
+		QFile::remove(stagingPath);
+	}
 }
 
 template <typename Request>
@@ -824,7 +865,9 @@ auto ApiWrap::fileRequest(
 ApiWrap::ApiWrap(
 	base::weak_qptr<MTP::Instance> weak,
 	Fn<void(FnMut<void()>)> runner)
-: _mtp(weak, std::move(runner))
+: _instance(weak)
+, _runner(runner)
+, _mtp(weak, std::move(runner))
 , _fileCache(std::make_unique<LoadedFileCache>(kLocationCacheSize)) {
 	const auto requested = qEnvironmentVariableIntValue(
 		"TELEFORGE_EXPORT_FILES");
@@ -2018,6 +2061,15 @@ void ApiWrap::messagesCountLoaded(int localSplitIndex, int count) {
 	if (localSplitIndex + 1 < _chatProcess->info.splits.size()) {
 		requestMessagesCount(localSplitIndex + 1);
 	} else if (_chatProcess->start(_chatProcess->info)) {
+		if (const auto after = _settings->resumeAfterMessageId) {
+			if (!_plainMessages || _chatProcess->info.splits.size() != 1
+				|| _chatProcess->info.splits.front() != 0
+				|| _chatProcess->info.onlyMyMessages || !count) {
+				error("History no longer matches the saved export position.");
+				return;
+			}
+			_chatProcess->largestIdPlusOne = after + 1;
+		}
 		requestMessagesSlice();
 	}
 }
@@ -2426,10 +2478,7 @@ void ApiWrap::requestMessagesSlice() {
 		result.match([&](const MTPDmessages_messagesNotModified &data) {
 			error("Unexpected messagesNotModified received.");
 		}, [&](const auto &data) {
-			const auto last = MTPDmessages_messages::Is<decltype(data)>();
-			if (last) {
-				_chatProcess->lastSlice = true;
-			}
+			auto last = MTPDmessages_messages::Is<decltype(data)>();
 			if (data.vmessages().v.isEmpty()
 				&& _chatProcess->largestIdPlusOne == 1
 				&& !_chatProcess->ignoreSplitRanges) {
@@ -2446,15 +2495,57 @@ void ApiWrap::requestMessagesSlice() {
 				data.vusers(),
 				data.vchats(),
 				_chatProcess->info.relativePath);
-			if (_chatProcess->slice.has_value()) {
-				// The current slice is still saving media: keep the next page
-				// until it is written.
-				_chatProcess->prefetched = std::move(slice);
-				_chatProcess->prefetchedLast = last;
-				if (last) {
-					_chatProcess->lastSlice = false;
+			if (_settings->resumeAfterMessageId) {
+				// The cursor includes the slice currently being written, not
+				// just the last committed chunk, when this page is prefetched.
+				const auto boundary = _chatProcess->largestIdPlusOne;
+				auto &messages = slice.list;
+				std::erase_if(messages, [=](const Data::Message &message) {
+					return message.id < boundary;
+				});
+				std::stable_sort(messages.begin(), messages.end(),
+					[](const Data::Message &a, const Data::Message &b) {
+						return a.id < b.id;
+					});
+				messages.erase(std::unique(messages.begin(), messages.end(),
+					[](const Data::Message &a, const Data::Message &b) {
+						return a.id == b.id;
+					}), messages.end());
+			}
+			const auto received = ranges::count_if(slice.list, [&](const Data::Message &message) {
+				return !Data::SkipMessageByDate(message, *_settings);
+			});
+			if (received && !_chatProcess->fileProgress({ .messagesReceived = int(received) })) {
+				return;
+			}
+			auto &chat = *_chatProcess;
+			last = last || slice.list.empty();
+			if (_plainMessages) {
+				if (!slice.list.empty()) {
+					const auto next = slice.list.back().id + 1;
+					if (next <= chat.largestIdPlusOne) {
+						error("History cursor did not advance.");
+						return;
+					}
+					chat.largestIdPlusOne = next;
 				}
+				auto &batch = chat.collecting;
+				for (auto &message : slice.list) {
+					batch.list.push_back(std::move(message));
+				}
+				batch.peers.merge(slice.peers);
+				if (++chat.collectedPages < kChatMediaBatchPages && !last) {
+					requestMessagesSlice();
+					return;
+				}
+				slice = base::take(chat.collecting);
+				chat.collectedPages = 0;
+			}
+			if (chat.slice.has_value()) {
+				chat.prefetched = std::move(slice);
+				chat.prefetchedLast = last;
 			} else {
+				chat.lastSlice = last;
 				startMessagesSlice(std::move(slice));
 			}
 		});
@@ -2496,7 +2587,8 @@ void ApiWrap::requestChatMessages(
 		if (!_chatProcess) {
 			return true;
 		}
-		if (error.type() == u"CHANNEL_PRIVATE"_q
+		if (!_settings->resumeAfterMessageId
+			&& error.type() == u"CHANNEL_PRIVATE"_q
 			&& realPeerInput.type() == mtpc_inputPeerChannel
 			&& !_chatProcess->info.onlyMyMessages) {
 			LOG(("Export Info: Channel history is not available, "
@@ -2550,7 +2642,9 @@ void ApiWrap::requestChatMessages(
 				MTP_int(addOffset),
 				MTP_int(limit),
 				MTP_int(0), // max_id
-				MTP_int(0), // min_id
+				MTP_int(_settings->resumeAfterMessageId && offsetId > 1
+					? offsetId - 1
+					: 0), // min_id
 				MTP_long(0)  // hash
 			)).fail(plainFailHandler).done(doneHandler).send();
 		}
@@ -2619,9 +2713,18 @@ void ApiWrap::startMessagesSlice(Data::MessagesSlice &&slice) {
 			_chatProcess->largestIdPlusOne = slice.list.back().id + 1;
 		}
 	}
+	if (_topicProcess) {
+		const auto received = ranges::count_if(slice.list, [&](const Data::Message &message) {
+			return !Data::SkipMessageByDate(message, *_settings);
+		});
+		if (received && !process->fileProgress({ .messagesReceived = int(received) })) {
+			return;
+		}
+	}
 	process->slice = std::move(slice);
 	process->hydrationIndex = 0;
 	process->fileIndex = 0;
+	process->emojiIndex = 0;
 	process->messageFileWork.clear();
 	process->messageFileWorkIndex = 0;
 	process->messageFileWorkMessageIndex = -1;
@@ -3054,9 +3157,6 @@ void ApiWrap::loadNextMessageFile() {
 			++process.fileIndex;
 			continue;
 		}
-		if (!messageCustomEmojiReady(message)) {
-			return;
-		}
 		if (process.messageFileWorkMessageIndex < 0) {
 			buildMessageFileWork(process, message);
 		}
@@ -3099,6 +3199,7 @@ void ApiWrap::loadNextMessageFile() {
 		process.messageFileWorkMessageIndex = -1;
 		++process.fileIndex;
 	}
+	startDeferredFiles();
 	if (!_fileProcesses.empty()) {
 		// Wait for the in-flight downloads to finish; each completion
 		// re-enters this scheduler.
@@ -3107,6 +3208,16 @@ void ApiWrap::loadNextMessageFile() {
 	if (_fileFinishDepth > 0) {
 		_fileFinishPending = true;
 		return;
+	}
+	// Resolve inline emoji after scheduling ordinary attachments, so an
+	// emoji waiting on the network cannot block the attachment queue.
+	while (process.emojiIndex < list.size()) {
+		auto &message = list[process.emojiIndex];
+		if (!Data::SkipMessageByDate(message, *_settings)
+			&& !messageCustomEmojiReady(message)) {
+			return;
+		}
+		++process.emojiIndex;
 	}
 	finishMessagesSlice();
 }
@@ -3122,6 +3233,13 @@ void ApiWrap::finishMessagesSlice() {
 	if (!slice.list.empty()) {
 		const auto splitIndex = _chatProcess->info.splits[
 			_chatProcess->localSplitIndex];
+		for (auto &message : slice.list) {
+			message.historyPosition = Data::HistoryPosition{
+				.source = Data::HistoryPosition::Source::Chat,
+				.split = splitIndex,
+				.rawMessageId = message.id,
+			};
+		}
 		if (splitIndex < 0) {
 			slice = AdjustMigrateMessageIds(std::move(slice));
 		}
@@ -3183,7 +3301,7 @@ void ApiWrap::loadMessageFileDone(
 bool ApiWrap::loadMessageEmojiProgress(FileProgress progress) {
 	Expects(_chatProcess != nullptr);
 
-	const auto index = _chatProcess->fileIndex;
+	const auto index = _chatProcess->emojiIndex;
 	if (!_chatProcess->slice
 		|| index < 0
 		|| index >= _chatProcess->slice->list.size()) {
@@ -3206,7 +3324,7 @@ void ApiWrap::loadMessageEmojiDone(uint64 id, const QString &relativePath) {
 bool ApiWrap::loadTopicEmojiProgress(FileProgress progress) {
 	Expects(_topicProcess != nullptr);
 
-	const auto index = _topicProcess->fileIndex;
+	const auto index = _topicProcess->emojiIndex;
 	if (!_topicProcess->slice
 		|| index < 0
 		|| index >= _topicProcess->slice->list.size()) {
@@ -3540,9 +3658,6 @@ void ApiWrap::loadNextTopicMessageFile() {
 			++process.fileIndex;
 			continue;
 		}
-		if (!messageCustomEmojiReady(message)) {
-			return;
-		}
 		if (process.messageFileWorkMessageIndex < 0) {
 			buildMessageFileWork(process, message);
 		}
@@ -3586,12 +3701,23 @@ void ApiWrap::loadNextTopicMessageFile() {
 		process.messageFileWorkMessageIndex = -1;
 		++process.fileIndex;
 	}
+	startDeferredFiles();
 	if (!_fileProcesses.empty()) {
 		return;
 	}
 	if (_fileFinishDepth > 0) {
 		_fileFinishPending = true;
 		return;
+	}
+	// Resolve inline emoji after scheduling ordinary attachments, so an
+	// emoji waiting on the network cannot block the attachment queue.
+	while (process.emojiIndex < list.size()) {
+		auto &message = list[process.emojiIndex];
+		if (!Data::SkipMessageByDate(message, *_settings)
+			&& !messageCustomEmojiReady(message)) {
+			return;
+		}
+		++process.emojiIndex;
 	}
 	finishTopicMessagesSlice();
 }
@@ -3609,6 +3735,12 @@ void ApiWrap::finishTopicMessagesSlice() {
 	if (!slice.list.empty()) {
 		_topicProcess->offsetId = slice.list.back().id;
 		_topicProcess->processedCount += slice.list.size();
+		for (auto &message : slice.list) {
+			message.historyPosition = Data::HistoryPosition{
+				.source = Data::HistoryPosition::Source::Topic,
+				.rawMessageId = message.id,
+			};
+		}
 		if (!_topicProcess->handleSlice(std::move(slice))) {
 			return;
 		}
@@ -3758,8 +3890,15 @@ bool ApiWrap::writePreloadedFile(
 	} else if (!file.content.isEmpty()) {
 		const auto process = prepareFileProcess(file, origin);
 		if (const auto result = process->file.writeBlock(file.content)) {
-			file.relativePath = process->relativePath;
-			_fileCache->save(file.location, file.relativePath);
+			process->file.close();
+			const auto path = _settings->path + process->relativePath;
+			if (QFile::rename(process->stagingPath, path)) {
+				process->stagingPath.clear();
+				file.relativePath = process->relativePath;
+				_fileCache->save(file.location, file.relativePath);
+			} else {
+				ioError(Result(Result::Type::Error, path));
+			}
 		} else {
 			ioError(result);
 		}
@@ -3810,7 +3949,9 @@ void ApiWrap::loadFile(
 		}
 	}
 
+	process->lastActivity = crl::now();
 	loadFilePart(process);
+	watchFileTimeout(process, kMediaStartTimeout);
 
 	Ensures(!process->requests.empty());
 }
@@ -3842,14 +3983,15 @@ auto ApiWrap::prepareFileProcess(
 	}
 	_takenPaths.emplace(relativePath);
 
+	const auto randomId = base::RandomValue<uint64>();
 	auto result = std::make_shared<FileProcess>(
-		_settings->path + relativePath,
+		_settings->path + relativePath + u".part-"_q + QString::number(randomId, 16),
 		_stats);
 	result->relativePath = relativePath;
 	result->location = file.location;
 	result->size = file.size;
 	result->origin = origin;
-	result->randomId = base::RandomValue<uint64>();
+	result->randomId = randomId;
 	return result;
 }
 
@@ -3873,6 +4015,95 @@ void ApiWrap::loadFilePart(const std::shared_ptr<FileProcess> &process) {
 	}
 }
 
+void ApiWrap::watchFileTimeout(
+		const std::shared_ptr<FileProcess> &process,
+		crl::time delay) {
+	const auto weak = std::weak_ptr<FileProcess>(process);
+	const auto runner = _runner;
+	crl::on_main([=] {
+		base::call_delayed(delay, [=] {
+			runner([=] {
+				const auto file = weak.lock();
+				if (!file || file->finished) {
+					return;
+				}
+				const auto timeout = file->file.empty()
+					? kMediaStartTimeout
+					: kMediaIdleTimeout;
+				const auto remaining = timeout - (crl::now() - file->lastActivity);
+				if (remaining > 0) {
+					watchFileTimeout(file, remaining);
+					return;
+				}
+				const auto active = ranges::find(_fileProcesses, file);
+				if (active == end(_fileProcesses)) {
+					return;
+				}
+				if (file->requestId) {
+					_mtp.request(base::take(file->requestId)).cancel();
+				}
+				filePartCancelPending(*file);
+				file->requests.clear();
+				if (file->timeoutRetries >= kMediaTimeoutRetries) {
+					filePartUnavailable(file);
+					return;
+				}
+				if (file->timeoutRetries) {
+					restartStalledProxy(file->location.dcId);
+				}
+				++file->timeoutRetries;
+				// Keep the bytes and hash already written; buffered parts are
+				// fetched again from the first uncommitted offset.
+				file->offset = file->file.size();
+				_deferredFiles.push_back(file);
+				_fileProcesses.erase(active);
+				LOG(("Export Info: Media download timed out; retry %1 queued."
+					).arg(file->timeoutRetries));
+				if (_chatProcess && !file->origin.customEmojiId) {
+					loadNextMessageFile();
+				} else if (_topicProcess && !file->origin.customEmojiId) {
+					loadNextTopicMessageFile();
+				}
+				startDeferredFiles();
+			});
+		});
+	});
+}
+
+void ApiWrap::restartStalledProxy(int dcId) {
+	if (!dcId) {
+		return;
+	}
+	const auto now = crl::now();
+	if (const auto i = _proxyRestartAt.find(dcId); i != end(_proxyRestartAt)
+		&& now - i->second < 60000) {
+		return;
+	}
+	for (const auto &other : _fileProcesses) {
+		if (other->location.dcId == dcId
+			&& now - other->lastActivity < kMediaStartTimeout) {
+			return;
+		}
+	}
+	_proxyRestartAt[dcId] = now;
+	crl::on_main([weak = _instance, dcId] {
+		if (const auto instance = weak.get()) {
+			MTP::RestartProxyTransport(instance, MTP::ShiftDcId(dcId, MTP::kExportMediaDcShift));
+		}
+	});
+}
+
+void ApiWrap::startDeferredFiles() {
+	while (!_deferredFiles.empty() && int(_fileProcesses.size()) < _fileProcessesLimit) {
+		auto file = std::move(_deferredFiles.front());
+		_deferredFiles.pop_front();
+		_fileProcesses.push_back(file);
+		file->lastActivity = crl::now();
+		loadFilePart(file);
+		watchFileTimeout(file, file->file.empty() ? kMediaStartTimeout : kMediaIdleTimeout);
+	}
+}
+
 void ApiWrap::filePartCancelPending(FileProcess &process) {
 	for (auto &request : process.requests) {
 		if (request.requestId) {
@@ -3891,26 +4122,88 @@ void ApiWrap::filePartFinish(
 	guard->finished = true;
 	filePartCancelPending(*guard);
 	auto finalPath = relativePath;
-	if (!finalPath.isEmpty() && !guard->file.empty()) {
-		const auto hash = guard->hasher.result();
-		const auto it = _contentPaths.find(hash);
-		if (it != end(_contentPaths) && it->second != finalPath) {
-			// The same bytes are already stored under another Telegram id;
-			// drop this copy and point everything to the stored file.
-			guard->file.close();
-			if (QFile::remove(_settings->path + finalPath)) {
-				finalPath = it->second;
-				++_dedupFilesSaved;
-				LOG(("Export Info: Deduplicated media, %1 saved."
-					).arg(_dedupFilesSaved));
+	const auto contentAddressed = !finalPath.isEmpty()
+		&& _settings->format == Output::Format::Json
+		&& guard->location.data.type() != mtpc_inputTakeoutFileLocation;
+	if (contentAddressed) {
+		const auto digest = guard->hasher.result();
+		const auto hex = QString::fromLatin1(digest.toHex());
+		const auto subpath = '/' + hex.left(2) + '/' + hex;
+		// Check the legacy layout too: old message chunks retain their paths.
+		for (const auto &category : { u"sha256"_q, u"photos"_q, u"videos"_q,
+			u"audio"_q, u"stickers"_q, u"animations"_q, u"documents"_q }) {
+			const auto candidate = u"media/"_q + category + subpath;
+			const auto entry = QFileInfo(_settings->path + candidate);
+			if (entry.exists() || entry.isSymLink()) {
+				finalPath = candidate;
+				break;
 			}
-		} else if (it == end(_contentPaths)) {
-			_contentPaths.emplace(hash, finalPath);
-			_contentOrder.push_back(hash);
-			while (_contentOrder.size() > kContentIndexSize) {
-				const auto oldest = _contentOrder.front();
-				_contentOrder.pop_front();
-				_contentPaths.erase(oldest);
+		}
+		if (finalPath == relativePath) {
+			finalPath = u"media/"_q + MediaStoreCategory(relativePath) + subpath;
+		}
+		const auto path = _settings->path + finalPath;
+		guard->file.close();
+		const auto fail = [&] {
+			ioError(Output::Result(Output::Result::Type::Error, path));
+		};
+		if ((guard->size > 0 && guard->file.size() != guard->size)
+			|| !QDir().mkpath(QFileInfo(path).absolutePath())) {
+			fail();
+			return;
+		}
+		const auto existing = QFileInfo(path);
+		if (existing.exists() || existing.isSymLink()) {
+			auto stored = QFile(path);
+			auto check = QCryptographicHash(QCryptographicHash::Sha256);
+			if (existing.isSymLink() || !existing.isFile()
+				|| !stored.open(QIODevice::ReadOnly)
+				|| stored.size() != guard->file.size()
+				|| !check.addData(&stored) || check.result() != digest
+				|| !QFile::remove(guard->stagingPath)) {
+				fail();
+				return;
+			}
+			++_dedupFilesSaved;
+			_dedupBytesSaved += guard->file.size();
+		} else if (!QFile::rename(guard->stagingPath, path)) {
+			fail();
+			return;
+		}
+		guard->stagingPath.clear();
+	} else {
+		if (!finalPath.isEmpty()) {
+			const auto path = _settings->path + finalPath;
+			guard->file.close();
+			if ((guard->size > 0 && guard->file.size() != guard->size)
+				|| !QFile::rename(guard->stagingPath, path)) {
+				ioError(Output::Result(Output::Result::Type::Error, path));
+				return;
+			}
+			guard->stagingPath.clear();
+		}
+		if (!finalPath.isEmpty() && !guard->file.empty()) {
+			const auto hash = guard->hasher.result();
+			const auto it = _contentPaths.find(hash);
+			if (it != end(_contentPaths) && it->second != finalPath) {
+				// The same bytes are already stored under another Telegram id;
+				// drop this copy and point everything to the stored file.
+				guard->file.close();
+				if (QFile::remove(_settings->path + finalPath)) {
+					finalPath = it->second;
+					++_dedupFilesSaved;
+					_dedupBytesSaved += guard->file.size();
+					LOG(("Export Info: Deduplicated media, %1 saved."
+						).arg(_dedupFilesSaved));
+				}
+			} else if (it == end(_contentPaths)) {
+				_contentPaths.emplace(hash, finalPath);
+				_contentOrder.push_back(hash);
+				while (_contentOrder.size() > kContentIndexSize) {
+					const auto oldest = _contentOrder.front();
+					_contentOrder.pop_front();
+					_contentPaths.erase(oldest);
+				}
 			}
 		}
 	}
@@ -3963,6 +4256,7 @@ void ApiWrap::filePartFinish(
 			loadNextTopicMessageFile();
 		}
 	}
+	startDeferredFiles();
 }
 
 void ApiWrap::filePartFailed(
@@ -4052,6 +4346,7 @@ void ApiWrap::filePartDone(
 
 		i->requestId = 0;
 		i->bytes = data.vbytes().v;
+		process->lastActivity = crl::now();
 
 		auto &file = process->file;
 		while (!requests.empty() && !requests.front().bytes.isEmpty()) {
@@ -4105,6 +4400,7 @@ void ApiWrap::filePartRetryReference(
 	Expects(process->requestId == 0);
 	Expects(process->requests.empty());
 
+	process->lastActivity = crl::now();
 	process->location = std::move(location);
 	process->requests.push_back({ offset });
 	auto &request = process->requests.back();
@@ -4393,6 +4689,19 @@ void ApiWrap::error(const QString &text) {
 
 void ApiWrap::ioError(const Output::Result &result) {
 	_ioErrors.fire_copy(result);
+}
+
+std::vector<ApiWrap::DownloadProgress> ApiWrap::activeDownloads() const {
+	auto result = std::vector<DownloadProgress>();
+	result.reserve(_fileProcesses.size());
+	for (const auto &file : _fileProcesses) {
+		if (file->size > 0 && file->file.size() >= file->size) {
+			continue;
+		}
+		result.push_back({ file->randomId, file->relativePath, 0,
+			file->file.size(), file->size });
+	}
+	return result;
 }
 
 ApiWrap::~ApiWrap() = default;

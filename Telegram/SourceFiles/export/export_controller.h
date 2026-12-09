@@ -32,6 +32,12 @@ struct PasswordCheckState {
 	MTPInputPeer singlePeer = MTP_inputPeerEmpty();
 };
 
+struct MediaDownloadState {
+	QString name;
+	int64 ready = 0;
+	int64 total = 0;
+};
+
 struct ProcessingState {
 	enum class Step {
 		Initializing,
@@ -73,6 +79,10 @@ struct ProcessingState {
 	QString bytesName;
 	int64 bytesLoaded = 0;
 	int64 bytesCount = 0;
+	std::vector<MediaDownloadState> mediaDownloads;
+	int resumedMessages = 0;
+	uint64 duplicatesRemoved = 0;
+	int64 dedupBytesSaved = 0;
 };
 
 struct ApiErrorState {
@@ -90,6 +100,9 @@ struct FinishedState {
 	QString path;
 	int filesCount = 0;
 	int64 bytesCount = 0;
+	int resumedMessages = 0;
+	uint64 duplicatesRemoved = 0;
+	int64 dedupBytesSaved = 0;
 };
 
 using State = std::variant<

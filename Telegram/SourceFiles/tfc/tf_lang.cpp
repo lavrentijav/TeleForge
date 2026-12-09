@@ -82,7 +82,7 @@ TfLanguage::TfLanguage() = default;
 
 void TfLanguage::init() {
 	if (!instance) instance = new TfLanguage;
-	if (ApplyLocalLanguagePack()) return;
+	if (Lang::GetInstance().isCustom() || ApplyLocalLanguagePack()) return;
 	instance->loadCachedLanguage();
 	if (IsRussianUiLanguage()) {
 		ApplyBundledRussianOverlay();
@@ -158,7 +158,7 @@ void TfLanguage::saveCachedLanguage(const QByteArray &json, const QString &langI
 }
 
 void TfLanguage::fetchLanguage(const QString &id, const QString &baseId) {
-	if (ApplyLocalLanguagePack()) return;
+	if (Lang::GetInstance().isCustom() || ApplyLocalLanguagePack()) return;
 	auto finalLangPackId = langMapping.contains(id) ? langMapping[id] : id;
 	_currentLangId = finalLangPackId.isEmpty() ? baseId : finalLangPackId;
 
@@ -187,6 +187,11 @@ void TfLanguage::fetchLanguage(const QString &id, const QString &baseId) {
 
 void TfLanguage::fetchFinished() {
 	if (!_chkReply) return;
+	if (Lang::GetInstance().isCustom()) {
+		_chkReply->deleteLater();
+		_chkReply = nullptr;
+		return;
+	}
 
 	QString langPackBaseId = Lang::GetInstance().baseId();
 	QString langPackId = Lang::GetInstance().id();

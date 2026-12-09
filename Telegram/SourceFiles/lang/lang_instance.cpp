@@ -192,7 +192,8 @@ QString PluralCodeForCustom(
 	if (const auto match = qthelp::regex_match(
 			"_([a-z]{2,3}_[A-Z]{2,3}|\\-[a-z]{2,3})?\\.",
 			name)) {
-		return match->captured(1);
+		const auto code = match->captured(1);
+		return code.startsWith(u'-') ? code.mid(1) : code;
 	}
 	return DefaultLanguageId();
 }

@@ -80,6 +80,8 @@ struct Settings {
 
 	QString path;
 	bool forceSubPath = false;
+	int32 resumeAfterMessageId = 0;
+	int resumeMessagesWritten = 0;
 	bool includeDeleted = false;
 	bool packageAsZip = false;
 	Output::Format format = Output::Format();

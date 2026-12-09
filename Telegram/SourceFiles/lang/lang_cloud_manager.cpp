@@ -524,40 +524,30 @@ void CloudManager::performSwitchToCustom() {
 		}
 
 		const auto filePath = result.paths.front();
-		auto loader = Lang::FileParser(
-			filePath,
-			{ tr::lng_sure_save_language.base });
+		auto loader = Lang::FileParser(filePath, {});
 		if (loader.errors().isEmpty()) {
 			if (_api) {
 				_api->request(
 					base::take(_switchingToLanguageRequest)
 				).cancel();
 			}
-			if (canApplyWithoutRestart(u"#custom"_q)) {
-				_langpack.switchToCustomFile(filePath);
-			} else {
-				const auto values = loader.found();
-				const auto getValue = [&](ushort key) {
-					const auto it = values.find(key);
-					return (it == values.cend())
-						? GetOriginalValue(key)
-						: it.value();
-				};
-				const auto text = tr::lng_sure_save_language(tr::now)
-					+ "\n\n"
-					+ getValue(tr::lng_sure_save_language.base);
-				const auto change = [=] {
-					_langpack.switchToCustomFile(filePath);
-					Core::Restart();
-				};
-				Ui::show(
-					Ui::MakeConfirmBox({
-						.text = text,
-						.confirmed = change,
-						.confirmText = tr::lng_box_ok(),
-					}),
-					Ui::LayerOption::KeepOther);
+			const auto restart = !canApplyWithoutRestart(u"#custom"_q);
+			auto text = tr::tf_CustomLanguageDisclaimer(tr::now);
+			if (restart) {
+				text += u"\n\n"_q + tr::lng_sure_save_language(tr::now);
 			}
+			const auto change = [=] {
+				if (!weak) return;
+				_langpack.switchToCustomFile(filePath);
+				if (restart) Core::Restart();
+			};
+			Ui::show(
+				Ui::MakeConfirmBox({
+					.text = text,
+					.confirmed = change,
+					.confirmText = tr::lng_box_ok(),
+				}),
+				Ui::LayerOption::KeepOther);
 		} else {
 			Ui::show(
 				Ui::MakeInformBox(

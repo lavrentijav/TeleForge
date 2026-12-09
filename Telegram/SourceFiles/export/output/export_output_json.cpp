@@ -13,10 +13,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/utils.h"
 
 #include <QtCore/QDateTime>
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonValue>
+#include <QtCore/QRegularExpression>
+
+#include <limits>
 
 namespace Export {
 namespace Output {
@@ -26,6 +31,34 @@ using Context = details::JsonContext;
 
 // Messages per JSON chunk file.
 constexpr auto kMessageChunkSize = 5000;
+
+void CountCommittedJson(Stats *stats, int64 bytes) {
+	if (!stats) {
+		return;
+	}
+	stats->incrementFiles();
+	while (bytes > 0) {
+		const auto block = int(std::min<int64>(bytes, 1 << 30));
+		stats->incrementBytes(block);
+		bytes -= block;
+	}
+}
+
+Result WriteAtomicJson(
+		const QString &path,
+		const QJsonObject &object,
+		Stats *stats) {
+	auto file = QSaveFile(path);
+	const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Indented);
+	if (!QDir().mkpath(QFileInfo(path).absolutePath())
+		|| !file.open(QIODevice::WriteOnly)
+		|| file.write(bytes) != bytes.size()
+		|| !file.commit()) {
+		return Result(Result::Type::Error, path);
+	}
+	CountCommittedJson(stats, bytes.size());
+	return Result::Success();
+}
 
 struct RichSerializeContext {
 	Context &json;
@@ -1522,7 +1555,9 @@ QByteArray SerializeMessage(
 		Context &context,
 		const Data::Message &message,
 		const std::map<PeerId, Data::Peer> &peers,
-		const QString &internalLinksDomain) {
+		const QString &internalLinksDomain,
+		QJsonArray *aliases = nullptr,
+		int64 *lastAliasId = nullptr) {
 	using namespace Data;
 
 	const auto deleted = message.deleted ? "true" : "";
@@ -1672,6 +1707,32 @@ QByteArray SerializeMessage(
 			}
 			Unexpected("Skip reason while writing file path.");
 		}());
+		if (aliases && lastAliasId) {
+			const auto id = ++*lastAliasId;
+			const auto path = file.relativePath;
+			auto alias = QJsonObject{
+				{ "id", qint64(id) },
+				{ "message_id", message.id },
+				{ "role", QString::fromUtf8(label) },
+				{ "suggested_name", QFileInfo(file.suggestedPath).fileName() },
+				{ "status", path.isEmpty() ? u"not_downloaded"_q : u"ready"_q },
+			};
+			if (!name.isEmpty()) {
+				alias["telegram_name"] = QString::fromUtf8(name);
+			}
+			if (!path.isEmpty()) {
+				alias["path"] = path;
+				const auto digest = QFileInfo(path).fileName();
+				static const auto pattern = QRegularExpression(u"^[0-9a-f]{64}$"_q);
+				if (path.startsWith(u"media/"_q) && digest.size() == 64
+					&& digest.contains(pattern)) {
+					alias["sha256"] = digest;
+				}
+			}
+			aliases->append(alias);
+			push(label + "_media_id", id);
+		}
+
 	};
 	const auto pushPhoto = [&](const Image &image) {
 		pushPath(image.file, "photo");
@@ -2121,7 +2182,7 @@ QByteArray SerializeMessage(
 		pushSpoiler(photo);
 		pushTTL();
 	}, [&](const Document &data) {
-		pushPath(data.file, "file");
+		pushPath(data.file, "file", data.name);
 		push("file_name", data.name);
 		push("file_size", data.file.size);
 		if (data.thumb.width > 0) {
@@ -2470,6 +2531,10 @@ Result JsonWriter::start(
 	_settings = base::duplicate(settings);
 	_environment = environment;
 	_stats = stats;
+	const auto mainPath = pathWithRelativePath(mainFileRelativePath());
+	if (_settings.resumeAfterMessageId && QFileInfo(mainPath).isSymLink()) {
+		return Result(Result::Type::Error, mainPath);
+	}
 	_output = fileWithRelativePath(mainFileRelativePath());
 	auto block = pushNesting(Context::kObject);
 	block.append(prepareObjectItemStart("version"));
@@ -2982,11 +3047,42 @@ Result JsonWriter::writeDialogStart(const Data::DialogInfo &data) {
 	_currentChat.chunks.clear();
 	_chatChunkIndex = 0;
 	_chatMessagesInChunk = 0;
-	_chatChunkOpen = false;
 	_chatHadItem = false;
 	_chatContext.nesting.clear();
 	_chatOutput = nullptr;
-	return Result::Success();
+	if (_settings.resumeAfterMessageId) {
+		const auto path = pathWithRelativePath(
+			_currentChat.relativePath + "/info.json");
+		auto file = QFile(path);
+		if (!file.open(QIODevice::ReadOnly) || file.size() > 8 * 1024 * 1024) {
+			return Result(Result::Type::Error, path);
+		}
+		const auto info = QJsonDocument::fromJson(file.readAll()).object();
+		const auto history = info["history_position"].toObject();
+		const auto chunks = info["messages_chunks"].toArray();
+		const auto count = info["messages_count"].toInteger(-1);
+		if (info["status"].toString() != u"in_progress"_q
+			|| info["id"].toString().toUtf8() != _currentChat.bareId
+			|| info["type"].toString().toUtf8() != _currentChat.type
+			|| history["raw_message_id"].toInt() != _settings.resumeAfterMessageId
+			|| count <= 0 || count > std::numeric_limits<int>::max()
+			|| count % kMessageChunkSize || count / kMessageChunkSize != chunks.size()) {
+			return Result(Result::Type::Error, path);
+		}
+		for (const auto &chunk : chunks) {
+			_currentChat.chunks.push_back(chunk.toString());
+		}
+		_currentChat.aliasChunks = info["media_alias_chunks"].toArray();
+		_currentChat.lastAliasId = info["last_media_alias_id"].toInteger();
+		_chatChunkIndex = int(chunks.size());
+		_currentChat.messagesCount = int(count);
+		_currentChat.lastMessageId = _settings.resumeAfterMessageId;
+		_currentChat.historyPosition = Data::HistoryPosition{
+			.rawMessageId = _settings.resumeAfterMessageId,
+		};
+		return Result::Success();
+	}
+	return writeChatInfo(_currentChat);
 }
 
 Result JsonWriter::validateDialogsMode(bool isLeftChannel) {
@@ -3016,17 +3112,7 @@ Result JsonWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 		if (Data::SkipMessageByDate(message, _settings)) {
 			continue;
 		}
-		if (!_chatChunkOpen) {
-			if (const auto result = ensureChatChunk(); !result) {
-				return result;
-			}
-		} else if (_chatMessagesInChunk >= kMessageChunkSize) {
-			if (const auto result = flushChatBlock(block); !result) {
-				return result;
-			}
-			if (const auto result = closeChatChunk(); !result) {
-				return result;
-			}
+		if (!_chatOutput) {
 			if (const auto result = ensureChatChunk(); !result) {
 				return result;
 			}
@@ -3038,11 +3124,25 @@ Result JsonWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 			_chatContext,
 			message,
 			data.peers,
-			_environment.internalLinksDomain));
+			_environment.internalLinksDomain,
+			_settings.format == Format::Json ? &_chunkAliases : nullptr,
+			&_currentChat.lastAliasId));
 		_chatContext.nesting.clear();
 		_chatHadItem = true;
 		++_chatMessagesInChunk;
 		++_currentChat.messagesCount;
+		_currentChat.lastMessageId = message.id;
+		if (message.historyPosition) {
+			_currentChat.historyPosition = message.historyPosition;
+		}
+		if (_chatMessagesInChunk == kMessageChunkSize) {
+			if (const auto result = flushChatBlock(block); !result) {
+				return result;
+			}
+			if (const auto result = closeChatChunk(); !result) {
+				return result;
+			}
+		}
 	}
 	return flushChatBlock(block);
 }
@@ -3051,6 +3151,13 @@ Result JsonWriter::writeDialogEnd() {
 	Expects(_output != nullptr);
 
 	if (const auto result = closeChatChunk(); !result) {
+		return result;
+	}
+	if (const auto result = writeChatAliases(_currentChat); !result) {
+		return result;
+	}
+	_currentChat.complete = true;
+	if (const auto result = writeChatInfo(_currentChat); !result) {
 		return result;
 	}
 	_pendingChats.push_back(std::move(_currentChat));
@@ -3067,38 +3174,62 @@ Result JsonWriter::writeDialogsEnd() {
 }
 
 Result JsonWriter::ensureChatChunk() {
-	if (_chatChunkOpen) {
-		return Result::Success();
-	}
 	const auto name = u"messages_%1.json"_q.arg(
 		++_chatChunkIndex, 4, 10, QChar('0'));
-	_chatOutput = fileWithRelativePath(
+	const auto path = pathWithRelativePath(
 		_currentChat.relativePath + '/' + name);
-	_chatChunkOpen = true;
+	if (_settings.resumeAfterMessageId && QFileInfo::exists(path)) {
+		return Result(Result::Type::Error, path);
+	}
+	_chatOutput = std::make_unique<QSaveFile>(path);
+	if (!QDir().mkpath(QFileInfo(path).absolutePath())
+		|| !_chatOutput->open(QIODevice::WriteOnly)
+		|| _chatOutput->write("[", 1) != 1) {
+		_chatOutput.reset();
+		return Result(Result::Type::Error, path);
+	}
 	_chatHadItem = false;
 	_chatMessagesInChunk = 0;
-	_chatContext.nesting.clear();
+	_chatChunkBytes = 1;
 	_currentChat.chunks.push_back(name);
-	return _chatOutput->writeBlock("[");
+	return Result::Success();
 }
 
 Result JsonWriter::closeChatChunk() {
-	if (!_chatChunkOpen) {
+	if (!_chatOutput) {
 		return Result::Success();
 	}
-	_chatChunkOpen = false;
-	const auto result = _chatOutput->writeBlock("\n]");
-	_chatOutput = nullptr;
-	return result;
+	if (!_chunkAliases.isEmpty()) {
+		const auto name = u"media_aliases_%1.json"_q.arg(
+			_chatChunkIndex, 4, 10, QChar('0'));
+		const auto path = pathWithRelativePath(_currentChat.relativePath + '/' + name);
+		if (const auto result = WriteAtomicJson(path,
+				QJsonObject{ { "aliases", _chunkAliases } }, _stats); !result) {
+			return result;
+		}
+		_currentChat.aliasChunks.append(name);
+		_chunkAliases = QJsonArray();
+	}
+	const auto file = std::move(_chatOutput);
+	if (file->write("\n]", 2) != 2 || !file->commit()) {
+		return Result(Result::Type::Error, file->fileName());
+	}
+	CountCommittedJson(_stats, _chatChunkBytes + 2);
+	return writeChatInfo(_currentChat);
 }
 
 Result JsonWriter::flushChatBlock(QByteArray &block) {
 	if (block.isEmpty()) {
 		return Result::Success();
 	}
-	const auto result = _chatOutput->writeBlock(block);
+	if (_chatOutput->write(block) != block.size()) {
+		const auto path = _chatOutput->fileName();
+		_chatOutput.reset();
+		return Result(Result::Type::Error, path);
+	}
+	_chatChunkBytes += block.size();
 	block.clear();
-	return result;
+	return Result::Success();
 }
 
 Result JsonWriter::writeChatsIndex() {
@@ -3165,6 +3296,47 @@ Result JsonWriter::writeChatsIndex() {
 	return writeList("left_chats", _environment.aboutLeftChats, true);
 }
 
+Result JsonWriter::writeChatAliases(const ChatEntry &entry) {
+	if (entry.aliasChunks.isEmpty()) {
+		return Result::Success();
+	}
+	const auto folder = pathWithRelativePath(entry.relativePath + '/');
+	auto output = QSaveFile(folder + u"media_aliases.json"_q);
+	const auto fail = [&] { return Result(Result::Type::Error, output.fileName()); };
+	if (!output.open(QIODevice::WriteOnly) || output.write("[", 1) != 1) {
+		return fail();
+	}
+	auto first = true;
+	for (const auto &part : entry.aliasChunks) {
+		const auto name = part.toString();
+		auto input = QFile(folder + name);
+		if (name.isEmpty() || QFileInfo(name).fileName() != name
+			|| QFileInfo(input).isSymLink() || !input.open(QIODevice::ReadOnly)) {
+			return fail();
+		}
+		const auto aliases = QJsonDocument::fromJson(input.readAll()).object()["aliases"];
+		if (!aliases.isArray()) {
+			return fail();
+		}
+		for (const auto &alias : aliases.toArray()) {
+			const auto bytes = QJsonDocument(alias.toObject()).toJson(QJsonDocument::Compact);
+			if ((!first && output.write(",", 1) != 1) || output.write(bytes) != bytes.size()) {
+				return fail();
+			}
+			first = false;
+		}
+	}
+	if (output.write("]\n", 2) != 2) {
+		return fail();
+	}
+	const auto size = output.size();
+	if (!output.commit()) {
+		return fail();
+	}
+	CountCommittedJson(_stats, size);
+	return Result::Success();
+}
+
 Result JsonWriter::writeChatInfo(const ChatEntry &entry) {
 	auto object = QJsonObject();
 	object["id"] = QString::fromUtf8(entry.bareId);
@@ -3174,13 +3346,34 @@ Result JsonWriter::writeChatInfo(const ChatEntry &entry) {
 	object["type"] = QString::fromUtf8(entry.type);
 	object["is_left"] = entry.isLeft;
 	object["messages_count"] = entry.messagesCount;
+	object["status"] = entry.complete ? u"complete"_q : u"in_progress"_q;
+	if (entry.messagesCount) {
+		object["last_exported_message_id"] = entry.lastMessageId;
+	}
+	if (const auto &position = entry.historyPosition) {
+		auto history = QJsonObject();
+		history["source"] = (position->source == Data::HistoryPosition::Source::Chat)
+			? u"chat"_q : u"topic"_q;
+		history["split"] = position->split;
+		history["raw_message_id"] = position->rawMessageId;
+		object["history_position"] = history;
+	}
 	auto chunks = QJsonArray();
 	for (const auto &chunk : entry.chunks) {
 		chunks.append(chunk);
 	}
 	object["messages_chunks"] = chunks;
-	auto file = fileWithRelativePath(entry.relativePath + "/info.json");
-	return file->writeBlock(QJsonDocument(object).toJson(QJsonDocument::Indented));
+	if (!entry.aliasChunks.isEmpty()) {
+		object["media_alias_chunks"] = entry.aliasChunks;
+		object["last_media_alias_id"] = qint64(entry.lastAliasId);
+		if (entry.complete) {
+			object["media_aliases"] = u"media_aliases.json"_q;
+		}
+	}
+	return WriteAtomicJson(
+		pathWithRelativePath(entry.relativePath + "/info.json"),
+		object,
+		entry.complete ? _stats : nullptr);
 }
 
 Result JsonWriter::writeManifest() {
@@ -3204,9 +3397,6 @@ Result JsonWriter::writeManifest() {
 		}
 		object["messages_chunks"] = chunks;
 		chats.append(object);
-		if (const auto result = writeChatInfo(entry); !result) {
-			return result;
-		}
 	}
 	root["chats"] = chats;
 	if (_stats) {
@@ -3215,8 +3405,7 @@ Result JsonWriter::writeManifest() {
 		stats["bytes"] = double(_stats->bytesCount());
 		root["stats"] = stats;
 	}
-	auto file = fileWithRelativePath("manifest.json");
-	return file->writeBlock(QJsonDocument(root).toJson(QJsonDocument::Indented));
+	return WriteAtomicJson(pathWithRelativePath("manifest.json"), root, _stats);
 }
 
 Result JsonWriter::writeChatsStart(
@@ -3248,12 +3437,12 @@ Result JsonWriter::finish() {
 			return result;
 		}
 	}
-	if (const auto result = writeManifest(); !result) {
-		return result;
-	}
 	auto block = popNesting();
 	Assert(_context.nesting.empty());
-	return _output->writeBlock(block);
+	if (const auto result = _output->writeBlock(block); !result) {
+		return result;
+	}
+	return writeManifest();
 }
 
 QString JsonWriter::mainFilePath() {
